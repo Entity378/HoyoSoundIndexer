@@ -1,6 +1,7 @@
 # The naming pass shared by the CLI and the GUI, where order matters.
 # Dedupe keeps the first row of an id, and each cracker feeds on what the steps before it resolved.
 
+import re
 from typing import NamedTuple
 
 from src.characters import label_characters, slot_codenames
@@ -10,13 +11,15 @@ from src.cracking.families import crack_event_families
 from src.cracking.syncs import crack_sync_names
 from src.harvest import harvest_local_state_names
 from src.matching import (
-    attach_sync_wems, dedupe_matches, match_names, match_online_labels, prune_unmatched,
+    absent_event_matches, attach_sync_wems, dedupe_matches, match_names, match_online_labels, prune_unmatched,
 )
 from src.model import Kind, NameMatch
 from src.music import music_branch_matches
 from src.vocabulary import KNOWN_SYNC_NAMES
 from src.voice.from_harvest import crack_vo_names
 from src.voice.from_online import resolve_online_voices
+
+_INNER_CAPITAL_RE = re.compile(r"(?<=[A-Za-z])[A-Z]")
 
 
 # Raised between two steps once cancel() turns true.
@@ -40,13 +43,18 @@ def _check(cancel):
 def resolve_all_matches(index, names, scan_root, export=None, online=None, harvested_voice=None,
                         progress=None, cancel=None, crack=True):
     counts = {}
+    if export is not None:
+        names = export.absent_names(scan_root) + names
     matches, unmatched = match_names(names, index, progress=progress) if names else ([], [])
     _check(cancel)
 
     state_names = _state_candidates(scan_root, online, crack, counts, progress, cancel)
     _check(cancel)
-    state_matches, _unmatched_states = match_names(state_names, index, progress=progress)
-    matches.extend(state_matches)
+    state_matches, unmatched_states = match_names(state_names, index, progress=progress)
+    # A pool of a million names hits by chance the wems, which no game names by hash.
+    # A third of it is words of 3 or 4 letters, too short for an event.
+    matches.extend(m for m in state_matches
+                   if m.kind != Kind.DIRECT_WEM and (m.kind not in Kind.EVENTS or len(m.name) > 4))
     if crack:
         if progress:
             progress(0, 1, "Cracking unnamed tags...")
@@ -81,8 +89,9 @@ def resolve_all_matches(index, names, scan_root, export=None, online=None, harve
         counts["family_events"] = len(family_matches)
         _check(cancel)
         codenames = set(roster or saved_codenames) | set(slot_codenames(matches))
-        avatar_matches = crack_avatar_events(index, matches, codenames, progress=progress)
-        matches.extend(avatar_matches)
+        avatar_matches = crack_avatar_events(index, matches, codenames, family_matches, progress=progress)
+        renamed = {m.hash_id for m in avatar_matches}
+        matches = [m for m in matches if m.kind not in Kind.EVENTS or m.hash_id not in renamed] + avatar_matches
         counts["avatar_events"] = len(avatar_matches)
         _check(cancel)
         if progress:
@@ -101,16 +110,19 @@ def resolve_all_matches(index, names, scan_root, export=None, online=None, harve
 
     attach_sync_wems(index, matches)
     matches = dedupe_matches(matches)
+    matches.extend(absent_event_matches(matches, unmatched + unmatched_states))
     return ResolveResult(matches, prune_unmatched(matches, unmatched), counts)
 
 
+# The hashes ignore case and the first spelling of a name wins, so Walk goes before WaLK.
 def _state_candidates(scan_root, online, crack, counts, progress, cancel):
     if not crack:
         return sorted(KNOWN_SYNC_NAMES)
     local = harvest_local_state_names(scan_root, progress=progress, cancel=cancel)
     counts["local_state_candidates"] = len(local)
     online_candidates = online.state_candidates if online is not None else []
-    return sorted(set(local) | set(online_candidates) | set(KNOWN_SYNC_NAMES))
+    return sorted(set(local) | set(online_candidates) | set(KNOWN_SYNC_NAMES),
+                  key=lambda name: (len(_INNER_CAPITAL_RE.findall(name)), name))
 
 
 # The online paths win when the source lists them (GI, HSR), being verified and complete.

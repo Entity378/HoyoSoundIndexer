@@ -7,21 +7,23 @@ from src.hashing import FNV32_OFFSET, fnv1_32, fnv32_feed
 from src.model import Kind, NameMatch
 
 _ROUNDS = 3
-# Measured against decoy ids: with these floors no rule hit a decoy on HSR or GI, and one run in three on ZZZ.
+# Measured against decoy ids: these floors named none on HSR, and fewer than one a run on GI and ZZZ.
 _FAMILY_MIN_CODENAMES = 4
 _LEARNED_CODENAME_MIN_FAMILIES = 3
 _LEARNED_CODENAME_MINLEN = 3
 _EDIT_MIN_PAIRS = 10
-_EDIT_MAX = 12
-_EDIT_MIN_HITS = 10
+_EDIT_MAX = 20
+_EDIT_MIN_HITS = 3
 # Some battle lines number their takes before the codename: ev_vo_avatar_skill_maze_01_danhengil.
 _TAKES_BEFORE_CODENAME = ("01", "02", "03")
 
 
 # codenames are those of the roster and of the event slots, and the strong families teach more of them.
-def crack_avatar_events(index, matches, codenames, progress=None):
+# An event of family_matches may take a new name, since a family refill hits by chance more than these rules.
+def crack_avatar_events(index, matches, codenames, family_matches=(), progress=None):
     known = {m.hash_id: m.name.lower() for m in matches if m.kind in Kind.EVENTS}
     unresolved = (set(index.event_actions) | set(index.dialogue_children)) - set(known)
+    unresolved |= {m.hash_id for m in family_matches}
     codenames = set(codenames)
     if not unresolved or not codenames:
         return []
@@ -101,7 +103,7 @@ def _replay_edits(names, unresolved, codenames):
             for edit, variant in variants:
                 candidate = "_".join(variant)
                 hashed = fnv1_32(candidate)
-                if hashed in unresolved:
+                if hashed in unresolved and candidate not in names:
                     hits_by_edit[edit].setdefault(hashed, candidate)
     hits = {}
     for edit_hits in hits_by_edit.values():
@@ -121,12 +123,12 @@ def _take_variants(words, codenames):
     return variants
 
 
-# The edit's word deleted where it stands, else inserted there; None past the end of the name.
+# The edit's word deleted where it stands, else inserted there; None past the end of the name or after its twin.
 def _edited(words, edit):
     word, position = edit
     if position < len(words) and words[position] == word:
         return words[:position] + words[position + 1:]
-    if position <= len(words):
+    if position <= len(words) and words[position - 1:position] != [word]:
         return words[:position] + [word] + words[position:]
     return None
 

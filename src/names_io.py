@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 from src.config import APP_NAME
+from src.games import detect_game_from_path
 from src.model import Kind, NameMatch
 from src.wwise.hirc import ACTION_TYPE_NAMES
 
@@ -67,16 +68,23 @@ class ExportedNames:
                     yield entry.get("name"), kind, entry.get("id")
 
     # Rows are rebuilt from their saved ids, since labels like GI's music segments are not name hashes.
-    # Music branches are rebuilt from the restored state names instead, with every wem of the branch.
+    # Music branches are rebuilt from the restored state names instead, and absent_names gives the events with no bank.
     def matches(self, index):
         restored = []
         for name, kind, oid in self.entries():
-            if not name or not kind or not isinstance(oid, int) or kind == Kind.MUSIC_BRANCH:
+            if not name or not kind or not isinstance(oid, int) or kind in (Kind.MUSIC_BRANCH, Kind.ABSENT_EVENT):
                 continue
             wems = _restored_wems(index, kind, oid)
             if wems is not None:
                 restored.append(NameMatch(name, kind, wems, oid))
         return restored
+
+    # No bank here holds another game's events either, so only an export of the game scanned brings them back.
+    def absent_names(self, scan_root):
+        if detect_game_from_path(self.doc.get("scan_folder")) != detect_game_from_path(str(scan_root)):
+            return []
+        names = [row.get("name") for row in self.doc.get("absent_events", []) if isinstance(row, dict)]
+        return [name for name in names if isinstance(name, str)]
 
     def character_names(self):
         return self._names_map("avatar_names")
@@ -119,7 +127,7 @@ def export_txt(matches, out_path):
 
 
 def export_json(matches, unmatched, index, scan_root, names_file, out_path):
-    events, banks, direct_wems, externals, game_syncs = [], [], [], [], []
+    events, absent_events, banks, direct_wems, externals, game_syncs = [], [], [], [], [], []
     used_wems = set()
     for m in sorted(matches, key=lambda match: match.name.lower()):
         if m.kind in Kind.EVENTS:
@@ -132,6 +140,8 @@ def export_json(matches, unmatched, index, scan_root, names_file, out_path):
                 "wems": m.wem_ids,
             })
             used_wems.update(m.wem_ids)
+        elif m.kind == Kind.ABSENT_EVENT:
+            absent_events.append({"name": m.name, "id": m.hash_id})
         elif m.kind == Kind.BANK:
             banks.append({"name": m.name, "id": m.hash_id})
         elif m.kind == Kind.DIRECT_WEM:
@@ -148,12 +158,13 @@ def export_json(matches, unmatched, index, scan_root, names_file, out_path):
         "names_file": str(names_file),
         "stats": dict(sorted(index.stats.items())),
         "counts": {
-            "events": len(events), "banks": len(banks),
+            "events": len(events), "absent_events": len(absent_events), "banks": len(banks),
             "direct_wems": len(direct_wems), "externals": len(externals),
             "game_syncs": len(game_syncs),
             "wems": len(used_wems), "unmatched_names": len(unmatched),
         },
         "events": events,
+        "absent_events": absent_events,
         "banks": banks,
         "direct_wems": direct_wems,
         "externals": externals,

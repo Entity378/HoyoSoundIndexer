@@ -10,7 +10,9 @@ from pathlib import Path
 from blkdec import iter_blk_blocks
 
 from src.config import read_cache, write_cache
-from src.games import GAME_PROFILES, ZZZ_DATA_BLOCK_DIRS, persistent_twins
+from src.games import (
+    GAME_PROFILES, HSR_DATA_DIR, HSR_PLAIN_DIRS, ZZZ_DATA_BLOCK_DIRS, persistent_twins,
+)
 from src.vocabulary import DEFAULT_HARVEST_PREFIXES, HARVEST_PREFIXES_BY_GAME
 from src.voice.from_harvest import HarvestedVoice
 from src.voice.paths import VO_LEAF_RE, VO_PATH_RE, VO_PREFIX_RE
@@ -25,6 +27,7 @@ _PROGRESS_EVERY_FILES = 5
 _ISOLATED_NUL_RE = re.compile(rb"(?<=[\x01-\xff])\x00(?=[\x01-\xff])")
 # Any identifier, since state and switch names have no fixed prefix.
 IDENTIFIER_RE = re.compile(rb"[A-Za-z][A-Za-z0-9_]{2,79}")
+_IDENTIFIER_RUN_RE = re.compile(rb"[A-Za-z0-9_]{3,}")
 CACHE_KIND = "harvest"
 
 
@@ -172,13 +175,45 @@ def _metadata_files(root):
     return files
 
 
+def _zzz_data_blocks(root):
+    folder = next((root.joinpath(*parts) for parts in ZZZ_DATA_BLOCK_DIRS if root.joinpath(*parts).is_dir()), None)
+    return sorted(folder.glob("*.blk")) if folder else []
+
+
+def _hsr_plain_files(root):
+    data = root / HSR_DATA_DIR
+    folders = [(data if data.is_dir() else root).joinpath(*parts) for parts in HSR_PLAIN_DIRS]
+    return [path for folder in folders for path in sorted(folder.rglob("*")) if path.is_file()]
+
+
+# HSR writes a string right after its length byte, which from "0" up reads as part of a name itself.
+# So a run of name characters is tried from every place a length may be, and the hashes drop the wrong cuts.
+def _length_prefixed_names(data):
+    names = set()
+    for run in _IDENTIFIER_RUN_RE.finditer(data):
+        start, end = run.span()
+        length = data[start - 1] if start else 0
+        if 3 <= length <= end - start:
+            names.add(data[start:start + length])
+        for at in range(start, end - ord("0")):
+            length = data[at]
+            if length < end - at:
+                names.add(data[at + 1:at + 1 + length])
+    return {name for name in names if name[:1].isalpha()}
+
+
+# The files harvest_local_state_names reads, whose change makes a saved resolve stale.
+def local_name_files(scan_root):
+    root = Path(scan_root)
+    return _zzz_data_blocks(root) + _hsr_plain_files(root) + _metadata_files(root)
+
+
 # The candidate pool for music states and switch values, read on every scan with Crack on.
+# On HSR it also names half of the events, those of the abilities, the levels and the menus.
 def harvest_local_state_names(scan_root, progress=None, cancel=None):
     root = Path(scan_root)
     seen = set()
-    data_blocks_dir = next((root.joinpath(*parts) for parts in ZZZ_DATA_BLOCK_DIRS
-                            if root.joinpath(*parts).is_dir()), None)
-    blk_files = sorted(data_blocks_dir.glob("*.blk")) if data_blocks_dir else []
+    blk_files = _zzz_data_blocks(root)
     for i, blk in enumerate(blk_files):
         if cancel and cancel():
             break
@@ -187,6 +222,16 @@ def harvest_local_state_names(scan_root, progress=None, cancel=None):
         try:
             for block in iter_blk_blocks(str(blk), "ZZZ"):
                 seen.update(hit.group() for hit in IDENTIFIER_RE.finditer(block))
+        except Exception:
+            continue
+    plain_files = _hsr_plain_files(root)
+    for i, path in enumerate(plain_files):
+        if cancel and cancel():
+            break
+        if progress:
+            progress(i, len(plain_files), f"Reading game tables for names ({len(seen)})...")
+        try:
+            seen |= _length_prefixed_names(path.read_bytes())
         except Exception:
             continue
     for dat in _metadata_files(root):

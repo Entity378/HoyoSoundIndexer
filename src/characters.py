@@ -386,7 +386,7 @@ def characters_of_match(index, m):
             found.append(own_speaker)
         vocabulary = index.avatar_voice_names
     else:
-        parts = slot_parts(m.name) if m.kind in Kind.EVENTS else None
+        parts = slot_parts(m.name) if m.kind in Kind.ALL_EVENTS else None
         owner = names.get(parts[0].lower()) if parts else None
         if owner:
             found.append(owner)
@@ -411,7 +411,7 @@ def action_of_match(m):
     low = m.name.lower()
     if m.kind == Kind.EXTERNAL:
         return _known_action(_voice_stem(low).split("_"), _FILE_ACTION_KEYS) or category_of_path(m.name)
-    if m.kind not in Kind.EVENTS:
+    if m.kind not in Kind.ALL_EVENTS:
         return m.kind.lower()
     parts = slot_parts(m.name)
     if parts:

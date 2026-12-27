@@ -7,6 +7,8 @@ from pathlib import Path
 class Kind:
     EVENT = "Event"
     DIALOGUE_EVENT = "DialogueEvent"
+    # An event the game's files name but no scanned bank holds.
+    ABSENT_EVENT = "Event (no bank)"
     BANK = "Bank"
     # A wem whose own id is the hash of the name.
     DIRECT_WEM = "Direct WEM"
@@ -27,6 +29,7 @@ class Kind:
     TAGGED = "Tagged"
 
     EVENTS = (EVENT, DIALOGUE_EVENT)
+    ALL_EVENTS = EVENTS + (ABSENT_EVENT,)
     GROUPS = (STATE_GROUP, SWITCH_GROUP)
     VALUES = (STATE, SWITCH)
     SYNCS = (STATE, SWITCH, STATE_GROUP, SWITCH_GROUP)

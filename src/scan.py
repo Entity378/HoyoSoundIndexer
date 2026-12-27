@@ -209,11 +209,11 @@ class _HircReader:
         if parent and parent in self.index.object_ids:
             self.index.parents[oid].add(parent)
 
+    # An event may hold no action at all, and a copy that has some wins over one that has none.
     def _event(self, bank, _otype, oid, raw, p, end):
         index = self.index
-        actions = parse_event_actions(raw, p, end)
-        if actions:
-            index.event_actions.setdefault(oid, actions)
+        if not index.event_actions.get(oid):
+            index.event_actions[oid] = parse_event_actions(raw, p, end)
         if bank.header_id:
             index.event_banks[oid].add(bank.header_id)
         index.stats["events"] += 1

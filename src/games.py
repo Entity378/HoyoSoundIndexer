@@ -29,6 +29,10 @@ ZZZ_DATA_BLOCK_DIRS = (
     ("ZenlessZoneZero_Data", "Persistent", "Blocks", "Data"),
     ("Persistent", "Blocks", "Data"),
 )
+# HSR keeps its config tables and its Lua in the clear, with the names of the events and states they use.
+HSR_DATA_DIR = "StarRail_Data"
+HSR_PLAIN_DIRS = (("Persistent", "DesignData"), ("Persistent", "Lua"),
+                  ("StreamingAssets", "DesignData"), ("StreamingAssets", "Lua"))
 _LAUNCHER_GAME_DIRS = (("HoYoPlay", "games"), ("miHoYo Launcher", "games"))
 _SIBLING_SEARCH_DEPTH = 5
 

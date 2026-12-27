@@ -42,7 +42,7 @@ _CLOSE_WAIT_SECONDS = 3
 _MENU_TAGS = 8
 _FOLDER_PLACEHOLDER = "game root folder works too — pck files are found recursively (Persistent included)"
 _SEARCH_PLACEHOLDER = "search by name, by tag (state/switch name or id) or by ID — event/bank/wem id"
-_CRACK_TOOLTIP = ("Deep name cracking (a minute or two): tags, event families, context.\n"
+_CRACK_TOOLTIP = ("Deep name cracking (a minute or two): the game's own tables, tags, event families, context.\n"
                   "The result is saved per game and comes back in seconds on the next scans,\n"
                   "until the game files, the name sources or the tool change.")
 _PLAY_TOOLTIP = "Play or pause the selection (Space).\nEnter or a double click plays it from the start."
@@ -76,7 +76,7 @@ def _scan_and_resolve(game, folder, names_path, extra_names, online, harvested_v
     saved = key = None
     if crack:
         progress(0, 1, "Looking for saved cracked names...")
-        key = resolve_key(index, names, names_path, online, harvested_voice)
+        key = resolve_key(index, folder, names, names_path, online, harvested_voice)
         saved = load_saved_resolve(game, key)
     if saved is not None:
         result = restore_resolve(index, saved, folder, progress=progress, cancel=cancelled)

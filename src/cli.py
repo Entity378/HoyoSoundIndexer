@@ -145,7 +145,7 @@ def _gather_inputs(args, progress):
 
 def _print_counts(index, counts):
     if counts.get("local_state_candidates"):
-        print(f"\n  local state candidates: {counts['local_state_candidates']} (ZZZ data blocks)")
+        print(f"\n  local name candidates: {counts['local_state_candidates']} (from the game's own tables)")
     if "voices" in counts:
         externals = len(index.external_locations)
         percent = counts["voices"] / max(1, externals) * 100

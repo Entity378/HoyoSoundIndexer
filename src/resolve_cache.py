@@ -8,6 +8,8 @@ from datetime import datetime
 from pathlib import Path
 
 from src.config import read_cache, write_cache
+from src.harvest import local_name_files
+from src.model import Kind
 from src.names_io import ExportedNames
 from src.pipeline import resolve_all_matches
 
@@ -23,16 +25,21 @@ class SavedResolve(ExportedNames):
             if isinstance(row, list) and len(row) == 3:
                 yield row[0], row[1], row[2]
 
+    def absent_names(self, _scan_root):
+        return [name for name, kind, _oid in self.entries() if kind == Kind.ABSENT_EVENT]
+
     def saved_on(self):
         return self.doc.get("saved", "")
 
 
-def resolve_key(index, names, names_file, online, harvested_voice):
+def resolve_key(index, scan_root, names, names_file, online, harvested_voice):
     digest = hashlib.sha256()
     for ids in (index.bank_ids, index.object_ids, index.sync_ids, index.wem_locations,
                 index.external_locations):
         digest.update(array("Q", sorted(ids)).tobytes())
     _feed(digest, "names", names)
+    stats = [(path, path.stat()) for path in local_name_files(scan_root)]
+    _feed(digest, "local files", [f"{path}={stat.st_size}={stat.st_mtime_ns}" for path, stat in stats])
     if names_file:
         stat = Path(names_file).stat()
         _feed(digest, "names file", [Path(names_file).resolve(), stat.st_size, stat.st_mtime_ns])

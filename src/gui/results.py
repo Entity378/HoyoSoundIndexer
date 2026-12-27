@@ -24,7 +24,7 @@ TAGGED_ROW_LABEL = "(wems tagged with the character, no event of their own)"
 def bucket_of_kind(kind):
     if kind == Kind.EXTERNAL:
         return "vo"
-    if kind in Kind.EVENTS:
+    if kind in Kind.ALL_EVENTS:
         return "sfx"
     if kind in (Kind.MUSIC_SEGMENT, Kind.MUSIC, Kind.MUSIC_BRANCH):
         return "music"
@@ -34,7 +34,7 @@ def bucket_of_kind(kind):
 
 
 def bucket_of_match(m):
-    if m.kind in Kind.EVENTS and VO_EVENT_PATTERN.search(m.name.lower()):
+    if m.kind in Kind.ALL_EVENTS and VO_EVENT_PATTERN.search(m.name.lower()):
         return "vo"
     return bucket_of_kind(m.kind)
 

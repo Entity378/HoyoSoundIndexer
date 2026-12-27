@@ -22,7 +22,7 @@ TAG_PREFIXES = ("State_", "StateGroup_", "BGM_", "Music_", "Switch_", "SwitchGro
 GROUP_WRAPPERS = ("switchgroup_", "stategroup_", "switch_", "state_")
 GROUP_DOMAINS = ("avatarswitch", "avatar", "monster", "char", "vo")
 # States that only pad a music branch label.
-FILLER_STATE_NAMES = ("none", "false", "true", "state_false", "state_true")
+FILLER_STATE_NAMES = ("none", "false", "true", "state_false", "state_true", "switch_idle")
 
 # Reverse engineered by hand: the {} slot is refilled with every filler of the family.
 KNOWN_EVENT_TEMPLATES = ("play_vo_char_{}_charconfirm",)

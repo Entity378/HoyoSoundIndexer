@@ -1,7 +1,12 @@
+from collections import Counter
+
 from src.hashing import fnv1_32, fnv1_64, fnv64_feed
 from src.model import Kind, NameMatch
+from src.vocabulary import EVENT_VERB_WORDS
 
 _PROGRESS_EVERY_NAMES = 2000
+# The named events that must open with the same two words for an unmatched name to read as an event.
+_ABSENT_EVENT_MIN_FAMILY = 3
 
 
 # Syncs and named objects are tried only for names nothing else claimed.
@@ -64,6 +69,24 @@ def match_online_labels(id_names, index):
         if isinstance(name, str) and name and isinstance(category, str):
             out.append(NameMatch(name, category, index.wems_for_object(oid), oid))
     return out
+
+
+# Events the game's files name though no bank holds them, like HSR's Ev_sfx_avatar_MazeSkill_Tribbie.
+# A harvest also reads random text as names (EV_xh2), and no family of real events opens like that.
+def absent_event_matches(matches, unmatched):
+    families = Counter(_opening(m.name) for m in matches if m.kind in Kind.EVENTS)
+    absent = {}
+    for name in unmatched:
+        opening, rest = _opening(name), name.split("_")[2:]
+        # A name cut at a runtime slot stops at its family or at an underscore, as Ev_vo_monster_Appear_ does.
+        if (opening[0] in EVENT_VERB_WORDS and families[opening] >= _ABSENT_EVENT_MIN_FAMILY
+                and rest and rest[-1]):
+            absent.setdefault(fnv1_32(name), name)
+    return [NameMatch(name, Kind.ABSENT_EVENT, [], hashed) for hashed, name in absent.items()]
+
+
+def _opening(name):
+    return tuple(name.lower().split("_")[:2])
 
 
 # State rows get the wems their id selects, so searching a state lands on a playable row.
