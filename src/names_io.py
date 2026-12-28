@@ -1,5 +1,3 @@
-# Names files in, exports out; an export reloads one to one, so a resolve is never cracked twice.
-
 import json
 from pathlib import Path
 
@@ -8,202 +6,178 @@ from src.games import detect_game_from_path
 from src.model import Kind, NameMatch
 from src.wwise.hirc import ACTION_TYPE_NAMES
 
-# The export sections, with the kind of their rows (None when each row names its own).
-EXPORT_SECTIONS = (("events", None), ("banks", Kind.BANK), ("direct_wems", Kind.DIRECT_WEM),
-                   ("externals", Kind.EXTERNAL), ("game_syncs", None))
+EXPORT_SECTIONS = (
+    ("events", None),
+    ("banks", Kind.BNK),
+    ("direct_wems", Kind.DIRECT_WEM),
+    ("externals", Kind.EXTERNAL),
+    ("game_syncs", None),
+)
 
 
-def load_names(path):
-    return read_names_file(path)[0]
+def merge_unique(*text_lists):
+    # In order, since of two spellings of a name the first one wins.
+    merged = []
+    seen = set()
+    for texts in text_lists:
+        for text in texts:
+            if text not in seen:
+                seen.add(text)
+                merged.append(text)
+    return merged
 
 
-# For an export only the unmatched names come back: its rows are restored by id, not re-hashed.
-# Re-hashing 326k voice paths at 32 bits would only add false collisions.
 def read_names_file(path):
-    path = Path(path)
-    text = path.read_text(encoding="utf-8", errors="replace")
-    doc = None
-    if path.suffix.lower() == ".json":
+    # Of an export only the unmatched names come back: its rows are restored by id, not re-hashed.
+    # Re-hashing 326k voice paths at 32 bits would only add false collisions.
+    text = Path(path).read_text(encoding="utf-8", errors="replace")
+    document = None
+    if Path(path).suffix.lower() == ".json":
         try:
-            doc = json.loads(text)
-        except Exception:
-            doc = None
-    export = ExportedNames(doc) if isinstance(doc, dict) else None
-    if isinstance(doc, dict) and _is_export(doc):
-        return [name for name in doc.get("unmatched_names", []) if isinstance(name, str)], export
-    if isinstance(doc, list):
-        return [name for name in doc if isinstance(name, str) and name], None
+            document = json.loads(text)
+        except ValueError:
+            pass
+    if isinstance(document, list):
+        return [name for name in document if isinstance(name, str) and name], None
+    if isinstance(document, dict) and any(isinstance(document.get(section), list) for section, _ in EXPORT_SECTIONS):
+        return document.get("unmatched_names", []), ExportedNames(document)
     names = []
     for line in text.splitlines():
         line = line.strip()
         if line and not line.startswith("#"):
             names.append(line)
-    return names, export
-
-
-def _is_export(doc):
-    return any(isinstance(doc.get(section), list) for section, _kind in EXPORT_SECTIONS)
+    return names, None
 
 
 class ExportedNames:
-    def __init__(self, doc):
-        self.doc = doc
+    def __init__(self, document):
+        self.document = document
 
-    @classmethod
-    def read(cls, path):
-        if not path or not str(path).lower().endswith(".json"):
-            return None
-        try:
-            doc = json.loads(Path(path).read_text(encoding="utf-8", errors="replace"))
-        except Exception:
-            return None
-        return cls(doc) if isinstance(doc, dict) else None
+    def rows(self):
+        # A json of another tool may hold bare names or incomplete rows under the same keys.
+        for section, section_kind in EXPORT_SECTIONS:
+            for row in self.document.get(section, []):
+                if not isinstance(row, dict):
+                    continue
+                kind = section_kind or row.get("type") or row.get("kind")
+                if row.get("name") and kind and isinstance(row.get("id"), int):
+                    yield row["name"], kind, row["id"]
 
-    # (name, kind, id) of every saved row, in file order.
-    def entries(self):
-        for section, fixed_kind in EXPORT_SECTIONS:
-            for entry in self.doc.get(section, []):
-                if isinstance(entry, dict):
-                    kind = fixed_kind or entry.get("type") or entry.get("kind")
-                    yield entry.get("name"), kind, entry.get("id")
-
-    # Rows are rebuilt from their saved ids, since labels like GI's music segments are not name hashes.
-    # Music branches are rebuilt from the restored state names instead, and absent_names gives the events with no bank.
     def matches(self, index):
-        restored = []
-        for name, kind, oid in self.entries():
-            if not name or not kind or not isinstance(oid, int) or kind in (Kind.MUSIC_BRANCH, Kind.ABSENT_EVENT):
+        # Rows are rebuilt from their saved ids, since labels like GI's music segments are not name hashes.
+        # Music branches are rebuilt from the restored state names instead, and absent_names gives the events with no bank.
+        matches = []
+        for name, kind, hash_id in self.rows():
+            if kind in (Kind.MUSIC_BRANCH, Kind.ABSENT_EVENT):
                 continue
-            wems = _restored_wems(index, kind, oid)
-            if wems is not None:
-                restored.append(NameMatch(name, kind, wems, oid))
-        return restored
+            if kind == Kind.BNK:
+                wem_ids = []
+                is_known = hash_id in index.bnk_ids
+            elif kind == Kind.DIRECT_WEM:
+                wem_ids = [hash_id]
+                is_known = hash_id in index.locations_by_wem_id
+            elif kind == Kind.EXTERNAL:
+                wem_ids = [hash_id]
+                is_known = hash_id in index.locations_by_external_id
+            else:
+                wem_ids = index.wem_ids_of_object(hash_id)
+                is_known = hash_id in index.object_ids or hash_id in index.kind_by_sync_id
+            # The game may have dropped it since the export.
+            if is_known:
+                matches.append(NameMatch(name, kind, wem_ids, hash_id))
+        return matches
 
-    # No bank here holds another game's events either, so only an export of the game scanned brings them back.
     def absent_names(self, scan_root):
-        if detect_game_from_path(self.doc.get("scan_folder")) != detect_game_from_path(str(scan_root)):
+        # No bank here holds another game's events either, so only an export of the game scanned brings them back.
+        if detect_game_from_path(self.document.get("scan_folder")) != detect_game_from_path(str(scan_root)):
             return []
-        names = [row.get("name") for row in self.doc.get("absent_events", []) if isinstance(row, dict)]
-        return [name for name in names if isinstance(name, str)]
-
-    def character_names(self):
-        return self._names_map("avatar_names")
-
-    # An older file has none, and its rows then find a character only by speaker or event slot.
-    def avatar_codenames(self):
-        return self._names_map("avatar_codes")
-
-    def _names_map(self, key):
-        roster = self.doc.get(key)
-        if not isinstance(roster, dict):
-            return {}
-        return {code: value for code, value in roster.items() if isinstance(value, str)}
-
-
-# None when the index does not know the id, so an older export restores what still exists.
-def _restored_wems(index, kind, oid):
-    if kind == Kind.BANK:
-        return [] if oid in index.bank_ids else None
-    if kind == Kind.DIRECT_WEM:
-        return [oid] if oid in index.wem_locations else None
-    if kind == Kind.EXTERNAL:
-        return [oid] if oid in index.external_locations else None
-    wems = index.wems_for_object(oid)
-    if (oid not in index.object_ids and oid not in index.event_actions
-            and oid not in index.sync_ids and oid not in index.named_objects):
-        return None
-    return wems
+        return [row["name"] for row in self.document.get("absent_events", [])]
 
 
 def export_txt(matches, out_path):
-    seen = set()
-    lines = []
-    for m in matches:
-        if m.kind in Kind.EVENTS and m.name not in seen:
-            seen.add(m.name)
-            lines.append(m.name)
-    Path(out_path).write_text("\n".join(sorted(lines)) + "\n", encoding="utf-8")
-    return len(lines)
+    names = {match.name for match in matches if match.kind in Kind.EVENTS}
+    Path(out_path).write_text("\n".join(sorted(names)) + "\n", encoding="utf-8")
+    return len(names)
 
 
 def export_json(matches, unmatched, index, scan_root, names_file, out_path):
-    events, absent_events, banks, direct_wems, externals, game_syncs = [], [], [], [], [], []
-    used_wems = set()
-    for m in sorted(matches, key=lambda match: match.name.lower()):
-        if m.kind in Kind.EVENTS:
-            events.append({
-                "name": m.name,
-                "id": m.hash_id,
-                "type": m.kind,
-                "banks": sorted(index.event_banks.get(m.hash_id, ())),
-                "action_types": _action_type_names(index, m.hash_id),
-                "wems": m.wem_ids,
-            })
-            used_wems.update(m.wem_ids)
-        elif m.kind == Kind.ABSENT_EVENT:
-            absent_events.append({"name": m.name, "id": m.hash_id})
-        elif m.kind == Kind.BANK:
-            banks.append({"name": m.name, "id": m.hash_id})
-        elif m.kind == Kind.DIRECT_WEM:
-            direct_wems.append({"name": m.name, "id": m.hash_id})
-            used_wems.add(m.hash_id)
-        elif m.kind == Kind.EXTERNAL:
-            externals.append({"name": m.name, "id": m.hash_id})
-            used_wems.add(m.hash_id)
+    events, absent_events, bnks, direct_wems, externals, game_syncs = [], [], [], [], [], []
+    used_wem_ids = set()
+    for match in sorted(matches, key=lambda match: match.name.lower()):
+        row = {"name": match.name, "id": match.hash_id}
+        if match.kind in Kind.EVENTS:
+            action_types = set()
+            for action_id in index.action_ids_by_event_id.get(match.hash_id, ()):
+                action = index.actions_by_id.get(action_id)
+                if action:
+                    action_types.add(ACTION_TYPE_NAMES.get(action.type, f"type_{action.type}"))
+            row["type"] = match.kind
+            row["banks"] = sorted(index.bnk_ids_by_event_id.get(match.hash_id, ()))
+            row["action_types"] = sorted(action_types)
+            row["wems"] = match.wem_ids
+            events.append(row)
+            used_wem_ids.update(match.wem_ids)
+        elif match.kind == Kind.ABSENT_EVENT:
+            absent_events.append(row)
+        elif match.kind == Kind.BNK:
+            bnks.append(row)
+        elif match.kind == Kind.DIRECT_WEM:
+            direct_wems.append(row)
+            used_wem_ids.add(match.hash_id)
+        elif match.kind == Kind.EXTERNAL:
+            externals.append(row)
+            used_wem_ids.add(match.hash_id)
         else:
-            game_syncs.append({"name": m.name, "id": m.hash_id, "kind": m.kind})
-    doc = {
+            row["kind"] = match.kind
+            game_syncs.append(row)
+
+    wems = {}
+    relative_paths = {}
+    for wem_id in sorted(used_wem_ids):
+        languages = set()
+        sources = []
+        for location in index.locations_of(wem_id):
+            if location.file_path not in relative_paths:
+                path = Path(location.file_path)
+                if path.is_relative_to(scan_root):
+                    path = path.relative_to(scan_root)
+                relative_paths[location.file_path] = str(path)
+            languages.add(location.language)
+            sources.append({
+                "file": relative_paths[location.file_path],
+                "kind": location.kind,
+                "bnk": location.bnk_id or None,
+                "offset": location.offset,
+                "size": location.size,
+            })
+        wems[str(wem_id)] = {"languages": sorted(languages), "sources": sources}
+
+    document = {
         "tool": APP_NAME,
         "scan_folder": str(scan_root),
         "names_file": str(names_file),
         "stats": dict(sorted(index.stats.items())),
         "counts": {
-            "events": len(events), "absent_events": len(absent_events), "banks": len(banks),
-            "direct_wems": len(direct_wems), "externals": len(externals),
+            "events": len(events),
+            "absent_events": len(absent_events),
+            "banks": len(bnks),
+            "direct_wems": len(direct_wems),
+            "externals": len(externals),
             "game_syncs": len(game_syncs),
-            "wems": len(used_wems), "unmatched_names": len(unmatched),
+            "wems": len(used_wem_ids),
+            "unmatched_names": len(unmatched),
         },
         "events": events,
         "absent_events": absent_events,
-        "banks": banks,
+        "banks": bnks,
         "direct_wems": direct_wems,
         "externals": externals,
         "game_syncs": game_syncs,
-        "avatar_names": dict(sorted(index.character_names.items())),
-        "avatar_codes": dict(sorted(index.avatar_codenames.items())),
-        "wems": {str(wem_id): _wem_entry(index, wem_id, scan_root) for wem_id in sorted(used_wems)},
+        "avatar_names": dict(sorted(index.shown_name_by_spelling.items())),
+        "avatar_codes": dict(sorted(index.avatar_by_codename.items())),
+        "wems": wems,
         "unmatched_names": unmatched,
     }
     with open(out_path, "w", encoding="utf-8") as f:
-        json.dump(doc, f, indent=1, ensure_ascii=False)
+        json.dump(document, f, indent=1, ensure_ascii=False)
     return len(events)
-
-
-def _action_type_names(index, event_id):
-    names = set()
-    for action_id in index.event_actions.get(event_id, ()):
-        action = index.actions.get(action_id)
-        if action:
-            names.add(ACTION_TYPE_NAMES.get(action.type, f"type_{action.type}"))
-    return sorted(names)
-
-
-def _relative_path(path, root):
-    try:
-        return str(Path(path).relative_to(root))
-    except Exception:
-        return str(path)
-
-
-def _wem_entry(index, wem_id, scan_root):
-    locations = index.locations_of(wem_id)
-    return {
-        "languages": sorted({location.lang for location in locations}),
-        "sources": [{
-            "file": _relative_path(location.file_path, scan_root),
-            "kind": location.kind,
-            "bnk": location.bnk_id or None,
-            "offset": location.offset,
-            "size": location.size,
-        } for location in locations],
-    }

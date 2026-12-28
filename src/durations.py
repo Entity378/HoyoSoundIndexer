@@ -10,81 +10,60 @@ from src.wwise.wem import HEADER_BYTES, wem_duration_ms
 CACHE_KIND = "durations"
 # A cold read waits on the disk, which serves a few parallel reads faster.
 _READ_WORKERS = 4
-# Bumped when the header parsing changes, so older caches are read again.
-_FORMAT = 1
+_CACHE_FORMAT = 1
+# What a wem without a duration is kept as, so it is not read again on the next scan.
+_NO_DURATION = -1
 
 
-# Wem id -> milliseconds, for the wems whose codec gives one.
 def read_durations(index, game, progress=None, cancel=None):
-    biggest = _biggest_copies(index)
-    cached = _load_cache(game)
-    durations, pending = {}, defaultdict(list)
-    for wem_id, location in biggest.items():
-        entry = cached.get(wem_id)
-        if entry is not None and entry[0] == location.size:
-            durations[wem_id] = entry[1]
-        else:
-            pending[location.file_path].append((location.offset, location.size, wem_id))
-    if pending:
-        durations.update(_read_headers(pending, progress, cancel))
-        if not (cancel and cancel()):
-            _save_cache(game, biggest, durations)
-    return {wem_id: ms for wem_id, ms in durations.items() if ms >= 0}
+    cached = {}
+    document = read_cache(CACHE_KIND, game)
+    if document is not None and document.get("format") == _CACHE_FORMAT:
+        flat = document["wems"]
+        for wem_id, size, duration_ms in zip(flat[::3], flat[1::3], flat[2::3]):
+            cached[wem_id] = (size, duration_ms)
 
-
-# The same copy locations_of puts first: the biggest, the earliest on a tie.
-def _biggest_copies(index):
-    biggest = {}
-    for table in (index.wem_locations, index.external_locations):
-        for wem_id, locations in table.items():
-            for location in locations:
-                known = biggest.get(wem_id)
-                if known is None or location.size > known.size:
-                    biggest[wem_id] = location
-    return biggest
-
-
-# A wem without a duration is kept as -1, so it is not read again on the next scan.
-def _read_headers(pending, progress, cancel):
-    total = sum(len(entries) for entries in pending.values())
-
-    def read_file(path, entries):
-        found = {}
-        try:
-            with open(path, "rb", buffering=0) as f:
-                for offset, size, wem_id in sorted(entries):
-                    if cancel and cancel():
-                        break
-                    f.seek(offset)
-                    duration = wem_duration_ms(f.read(min(size, HEADER_BYTES)))
-                    found[wem_id] = -1 if duration is None else duration
-        except OSError:
-            pass
-        return found
-
+    locations = index.biggest_location_by_wem_id()
     durations = {}
-    with ThreadPoolExecutor(_READ_WORKERS) as pool:
-        futures = [pool.submit(read_file, path, entries) for path, entries in pending.items()]
-        for future in as_completed(futures):
-            durations.update(future.result())
-            if progress:
-                progress(len(durations), total, f"Reading wem durations ({len(durations):,} of {total:,})...")
+    unread_by_path = defaultdict(list)
+    for wem_id, location in locations.items():
+        size, duration_ms = cached.get(wem_id, (None, None))
+        if size == location.size:
+            durations[wem_id] = duration_ms
+        else:
+            unread_by_path[location.file_path].append((location.offset, location.size, wem_id))
+
+    if unread_by_path:
+        unread_count = len(locations) - len(durations)
+        read_count = 0
+        with ThreadPoolExecutor(_READ_WORKERS) as pool:
+            futures = [pool.submit(_read_file_durations, path, entries, cancel) for path, entries in unread_by_path.items()]
+            for future in as_completed(futures):
+                file_durations = future.result()
+                durations.update(file_durations)
+                read_count += len(file_durations)
+                if progress:
+                    message = f"Reading wem durations ({read_count:,} of {unread_count:,})..."
+                    progress(read_count, unread_count, message)
+        if not (cancel and cancel()):
+            flat = []
+            for wem_id, location in locations.items():
+                if wem_id in durations:
+                    flat += (wem_id, location.size, durations[wem_id])
+            write_cache(CACHE_KIND, game, {"format": _CACHE_FORMAT, "wems": flat})
+    return {wem_id: duration_ms for wem_id, duration_ms in durations.items() if duration_ms != _NO_DURATION}
+
+
+def _read_file_durations(path, entries, cancel):
+    durations = {}
+    try:
+        with open(path, "rb", buffering=0) as f:
+            for offset, size, wem_id in sorted(entries):
+                if cancel and cancel():
+                    break
+                f.seek(offset)
+                duration_ms = wem_duration_ms(f.read(min(size, HEADER_BYTES)))
+                durations[wem_id] = _NO_DURATION if duration_ms is None else duration_ms
+    except OSError:
+        pass
     return durations
-
-
-# The cache is one flat list of (id, size, ms) triples.
-def _load_cache(game):
-    doc = read_cache(CACHE_KIND, game)
-    if doc is None or doc.get("format") != _FORMAT or not isinstance(doc.get("wems"), list):
-        return {}
-    flat = doc["wems"]
-    return {flat[i]: (flat[i + 1], flat[i + 2]) for i in range(0, len(flat) - 2, 3)}
-
-
-def _save_cache(game, biggest, durations):
-    flat = []
-    for wem_id, location in biggest.items():
-        duration = durations.get(wem_id)
-        if duration is not None:
-            flat += (wem_id, location.size, duration)
-    write_cache(CACHE_KIND, game, {"format": _FORMAT, "wems": flat})

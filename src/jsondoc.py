@@ -1,5 +1,6 @@
 # Helpers for game tables whose field names are obfuscated, so values are found by walking everything.
 
+
 def walk_strings(node):
     if isinstance(node, str):
         yield node
@@ -11,8 +12,8 @@ def walk_strings(node):
             yield from walk_strings(value)
 
 
-# HSR wraps its text hashes as {"Hash": n}, so nested integers count too.
 def walk_scalars(node):
+    # HSR wraps its text hashes as {"Hash": n}, so nested integers count too.
     if isinstance(node, (str, int)) and not isinstance(node, bool):
         yield node
     elif isinstance(node, dict):
@@ -23,11 +24,11 @@ def walk_scalars(node):
             yield from walk_scalars(value)
 
 
-# ZZZ wraps its rows in a single top-level key, other tables are lists or keyed by id.
-def table_rows(doc):
-    if isinstance(doc, dict):
-        first = next(iter(doc.values()), None)
-        rows = first if isinstance(first, list) else list(doc.values())
-    else:
-        rows = doc
+def table_rows(document):
+    # ZZZ wraps its rows in a single top-level key, other tables are lists or keyed by id.
+    rows = document
+    if isinstance(document, dict):
+        rows = list(document.values())
+        if rows and isinstance(rows[0], list):
+            rows = rows[0]
     return [row for row in rows or [] if isinstance(row, dict)]

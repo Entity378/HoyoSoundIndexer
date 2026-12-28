@@ -1,55 +1,47 @@
-# The result tree: rows, or one node per action for a character, with wem locations built on expansion.
 # Numbers stay numbers in the items, so Qt sorts them itself, and a delegate per column formats them.
 
 import os
 import time
 
 from PyQt6.QtCore import QEvent, Qt, pyqtSignal
-from PyQt6.QtGui import QFont
-from PyQt6.QtWidgets import (
-    QAbstractItemView, QHeaderView, QStyledItemDelegate, QTreeWidget, QTreeWidgetItem,
-)
+from PyQt6.QtGui import QFont, QIcon
+from PyQt6.QtWidgets import QAbstractItemView, QHeaderView, QStyledItemDelegate, QTreeWidget, QTreeWidgetItem
 
 from src.audio import safe_file_stem
 from src.characters import action_label, action_sort_key
-from src.model import Kind, WemLocation
 from src.gui.results import ResultRow
-from src.gui.theme import BUCKET_COLORS, type_dot
+from src.gui.theme import BUCKET_COLORS, type_swatch
 from src.gui.widgets import format_count, format_duration, format_size
+from src.model import Kind, WemLocation
 
-# Items carry their ResultRow or WemLocation under this role, action nodes nothing.
-USER_ROLE = Qt.ItemDataRole.UserRole
+# Items carry their ResultRow or WemLocation under this role, action and lookup nodes nothing.
+DATA_ROLE = Qt.ItemDataRole.UserRole
 DISPLAY_ROLE = Qt.ItemDataRole.DisplayRole
-COLUMNS = ["Name / Source", "Type", "ID", "Language", "Wems", "Size", "Duration", "Tags"]
-COL_NAME, COL_TYPE, COL_ID, COL_LANGUAGE, COL_WEMS, COL_SIZE, COL_DURATION, COL_TAGS = range(len(COLUMNS))
-DEFAULT_WIDTHS = [500, 104, 116, 66, 56, 72, 76, 240]
+_COLUMNS = ("Name / Source", "Type", "ID", "Language", "Wems", "Size", "Duration", "Tags")
+(
+    COLUMN_NAME,
+    COLUMN_TYPE,
+    COLUMN_ID,
+    COLUMN_LANGUAGE,
+    COLUMN_WEMS,
+    COLUMN_SIZE,
+    COLUMN_DURATION,
+    COLUMN_TAGS,
+) = range(len(_COLUMNS))
+_DEFAULT_WIDTHS = (500, 104, 116, 66, 56, 72, 76, 240)
+_MIN_NAME_WIDTH = 280
+_MIN_TAGS_WIDTH = 80
 # Qt compares 64-bit numbers as signed, so an id is stored minus 2^63 and shown plus it.
 _ID_SHIFT = 1 << 63
-# Quantities sit right-aligned and sort biggest first on the first click.
-_QUANTITIES = (COL_WEMS, COL_SIZE, COL_DURATION)
-_NAME_COLUMN_MIN = 280
-_TAGS_COLUMN_MIN = 80
-_TAG_TEXT_LIMIT = 160
-# The child marking a row whose wem locations are not built yet.
+_MAX_TAG_TEXT = 160
 _PLACEHOLDER = "..."
 _RIGHT = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
-
-
-def _format_id(value):
-    return str(value + _ID_SHIFT)
-
-
-_FORMATTERS = {COL_ID: _format_id, COL_WEMS: format_count, COL_SIZE: format_size,
-               COL_DURATION: format_duration}
-
-
-# Qt sorts an empty cell above every number in a descending sort, so the blanks hold 0 or -1 instead.
-def _set_numbers(item, item_id=None, wems=0, size=0, duration=-1):
-    if item_id is not None:
-        item.setData(COL_ID, DISPLAY_ROLE, item_id - _ID_SHIFT)
-    item.setData(COL_WEMS, DISPLAY_ROLE, wems)
-    item.setData(COL_SIZE, DISPLAY_ROLE, size)
-    item.setData(COL_DURATION, DISPLAY_ROLE, duration)
+_FORMATTERS = {
+    COLUMN_ID: lambda shifted_id: str(shifted_id + _ID_SHIFT),
+    COLUMN_WEMS: format_count,
+    COLUMN_SIZE: format_size,
+    COLUMN_DURATION: format_duration,
+}
 
 
 class _NumberDelegate(QStyledItemDelegate):
@@ -68,7 +60,6 @@ class _NumberDelegate(QStyledItemDelegate):
 
 
 class ResultsTree(QTreeWidget):
-    # Enter, Space and Ctrl+Left or Ctrl+Right, which the window turns into playback.
     play_requested = pyqtSignal()
     toggle_requested = pyqtSignal()
     step_requested = pyqtSignal(int)
@@ -78,9 +69,9 @@ class ResultsTree(QTreeWidget):
         self.model = None
         self.lookup_item = None
         self._shown = None
-        self._type_icons = {}
-        self._fitting_columns = False
-        self.setHeaderLabels(COLUMNS)
+        self._is_fitting_columns = False
+        self._bucket_icons = {bucket: QIcon(type_swatch(color)) for bucket, color in BUCKET_COLORS.items()}
+        self.setHeaderLabels(_COLUMNS)
         header = self.header()
         # Interactive everywhere: a Stretch section would absorb the space but refuse the user's drag.
         # So the fitting is done by hand in _on_section_resized.
@@ -88,9 +79,12 @@ class ResultsTree(QTreeWidget):
         header.setStretchLastSection(False)
         header.setCascadingSectionResizes(False)
         header.setMinimumSectionSize(40)
-        saved = saved_widths or []
-        for i, width in enumerate(DEFAULT_WIDTHS):
-            self.setColumnWidth(i, saved[i] if i < len(saved) and saved[i] > 20 else width)
+        widths = saved_widths or []
+        for column, default_width in enumerate(_DEFAULT_WIDTHS):
+            if column < len(widths) and widths[column] > 20:
+                self.setColumnWidth(column, widths[column])
+            else:
+                self.setColumnWidth(column, default_width)
         header.sectionResized.connect(self._on_section_resized)
         # Sorted by hand: with setSortingEnabled every row added, as on an expansion, re-sorts the whole list.
         header.setSectionsClickable(True)
@@ -98,13 +92,12 @@ class ResultsTree(QTreeWidget):
         header.setSortIndicatorClearable(True)
         header.setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
         header.sortIndicatorChanged.connect(self._on_sort_changed)
-        head = self.headerItem()
         for column, formatter in _FORMATTERS.items():
-            quantity = column in _QUANTITIES
-            self.setItemDelegateForColumn(column, _NumberDelegate(formatter, quantity, self))
-            if quantity:
-                head.setTextAlignment(column, _RIGHT)
-                head.setData(column, Qt.ItemDataRole.InitialSortOrderRole, Qt.SortOrder.DescendingOrder.value)
+            is_quantity = column != COLUMN_ID
+            self.setItemDelegateForColumn(column, _NumberDelegate(formatter, is_quantity, self))
+            if is_quantity:
+                self.headerItem().setTextAlignment(column, _RIGHT)
+                self.headerItem().setData(column, Qt.ItemDataRole.InitialSortOrderRole, Qt.SortOrder.DescendingOrder.value)
         self.viewport().installEventFilter(self)
         self.setFont(QFont("Segoe UI", 9))
         self.setUniformRowHeights(True)
@@ -114,408 +107,353 @@ class ResultsTree(QTreeWidget):
         self.setExpandsOnDoubleClick(False)
         self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.itemExpanded.connect(self._fill_children)
+        self.itemExpanded.connect(self._on_item_expanded)
 
     def column_widths(self):
-        return [self.columnWidth(i) for i in range(self.columnCount())]
+        return [self.columnWidth(column) for column in range(self.columnCount())]
 
-    def eventFilter(self, obj, event):
-        if obj is self.viewport() and event.type() == QEvent.Type.Resize:
-            self._fit_name_column()
-        return super().eventFilter(obj, event)
+    def eventFilter(self, watched, event):
+        if watched is self.viewport() and event.type() == QEvent.Type.Resize and not self._is_fitting_columns:
+            name_width = self.viewport().width() - sum(self.column_widths()[1:])
+            self._fit_column(COLUMN_NAME, max(_MIN_NAME_WIDTH, name_width))
+        return super().eventFilter(watched, event)
 
-    # A dragged border follows the mouse and the tags column absorbs the difference, down to its minimum.
-    # When the table already overflows, narrowing a column reduces the overflow instead.
-    def _on_section_resized(self, section, old, new):
-        if self._fitting_columns:
+    def _on_section_resized(self, section, old_width, new_width):
+        # A dragged border follows the mouse and the tags column absorbs the difference, down to its minimum.
+        # When the table already overflows, narrowing a column reduces the overflow instead.
+        if self._is_fitting_columns or section == COLUMN_TAGS:
             return
-        last = self.columnCount() - 1
-        if section == last:
-            return
-        self._fitting_columns = True
-        try:
-            tags = self.columnWidth(last)
-            leftover = self.viewport().width() - sum(self.columnWidth(i) for i in range(last))
-            wanted = min(tags - (new - old), max(tags, leftover))
-            self.setColumnWidth(last, max(_TAGS_COLUMN_MIN, wanted))
-        finally:
-            self._fitting_columns = False
+        tags_width = self.columnWidth(COLUMN_TAGS)
+        free_width = self.viewport().width() - sum(self.column_widths()[:COLUMN_TAGS])
+        wanted_width = min(tags_width - (new_width - old_width), max(tags_width, free_width))
+        self._fit_column(COLUMN_TAGS, max(_MIN_TAGS_WIDTH, wanted_width))
 
-    def _fit_name_column(self):
-        if self._fitting_columns:
-            return
-        self._fitting_columns = True
-        try:
-            others = sum(self.columnWidth(i) for i in range(1, self.columnCount()))
-            self.setColumnWidth(COL_NAME, max(_NAME_COLUMN_MIN, self.viewport().width() - others))
-        finally:
-            self._fitting_columns = False
+    def _fit_column(self, column, width):
+        self._is_fitting_columns = True
+        self.setColumnWidth(column, width)
+        self._is_fitting_columns = False
 
-    # Space, Enter and Ctrl+arrows would otherwise select, activate and collapse.
     def keyPressEvent(self, event):
+        # Space, Enter and Ctrl+arrows would otherwise select, activate and collapse.
         key = event.key()
         modifiers = event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier
-        if modifiers == Qt.KeyboardModifier.NoModifier:
-            if key == Qt.Key.Key_Space:
-                self.toggle_requested.emit()
-                return
-            if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and self.is_playable(self.playback_item()):
-                self.play_requested.emit()
-                return
-        elif modifiers == Qt.KeyboardModifier.ControlModifier and key in (Qt.Key.Key_Left, Qt.Key.Key_Right):
-            self.step_requested.emit(-1 if key == Qt.Key.Key_Left else 1)
-            return
-        super().keyPressEvent(event)
+        is_plain = modifiers == Qt.KeyboardModifier.NoModifier
+        is_ctrl = modifiers == Qt.KeyboardModifier.ControlModifier
+        if is_plain and key == Qt.Key.Key_Space:
+            self.toggle_requested.emit()
+        elif is_plain and key in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and self.is_playable(self.playback_item()):
+            self.play_requested.emit()
+        elif is_ctrl and key == Qt.Key.Key_Left:
+            self.step_requested.emit(-1)
+        elif is_ctrl and key == Qt.Key.Key_Right:
+            self.step_requested.emit(1)
+        else:
+            super().keyPressEvent(event)
 
-    # Rebuilding beats hiding rows one by one: 0.1 s against 1.4 s on 111k rows.
     def show_selection(self, model, selection, character=""):
+        # Rebuilding beats hiding rows one by one: 0.1 s against 1.4 s on 111k rows.
         started = time.time()
         self.model = model
         self._shown = (model, selection, character)
         self.setUpdatesEnabled(False)
-        self.lookup_item = None
         self.clear()
-        items = []
-        for lookup_id in selection.lookups:
-            item = self._lookup_item(lookup_id)
-            if item is None:
-                continue
-            items.append(item)
-            if self.lookup_item is None:
-                self.lookup_item = item
+        lookup_items = [self._lookup_item(lookup_id) for lookup_id in selection.lookup_ids]
+        self.lookup_item = lookup_items[0] if lookup_items else None
         rows = selection.sync_rows + selection.rows
+        action_nodes = []
         if character:
-            tagged = model.tagged_row(character, rows)
-            if tagged is not None:
-                rows = rows + [tagged]
-            groups = self._group_by_action(rows)
-            items.extend(groups[key] for key in sorted(groups, key=action_sort_key))
+            tagged_row = model.tagged_row(character, rows)
+            if tagged_row is not None:
+                rows.append(tagged_row)
+            action_nodes = self._action_nodes(rows)
+            items = lookup_items + action_nodes
         else:
-            items.extend(self._row_item(row) for row in rows)
-            groups = {}
+            items = lookup_items + [self._row_item(row) for row in rows]
         self.addTopLevelItems(items)
-        for node in groups.values():
-            node.setExpanded(True)
-        if self.lookup_item is not None:
-            self.lookup_item.setExpanded(True)
+        for item in lookup_items[:1] + action_nodes:
+            item.setExpanded(True)
         self._sort()
         self.setUpdatesEnabled(True)
         if os.environ.get("HSI_TIMING"):
             print(f"[timing] tree with {len(items)} rows: {time.time() - started:.2f}s", flush=True)
 
-    # The whole tree, or the children of one item, by the column the header shows.
     def _sort(self, item=None):
-        header = self.header()
-        column = header.sortIndicatorSection()
+        column = self.header().sortIndicatorSection()
+        order = self.header().sortIndicatorOrder()
         if column < 0:
             return
         if item is None:
-            self.sortItems(column, header.sortIndicatorOrder())
+            self.sortItems(column, order)
         else:
-            item.sortChildren(column, header.sortIndicatorOrder())
+            item.sortChildren(column, order)
 
-    # The third click on a header clears the sort, and the list goes back to the resolve order.
     def _on_sort_changed(self, column, _order):
+        # The third click on a header clears the sort, and the list goes back to the resolve order.
         if column >= 0:
             self._sort()
         elif self._shown is not None:
             self.show_selection(*self._shown)
 
-    def _group_by_action(self, rows):
-        groups, totals = {}, {}
+    def _action_nodes(self, rows):
+        rows_by_action = {}
         for row in rows:
-            key = row.action
-            node = groups.get(key)
-            if node is None:
-                node = QTreeWidgetItem([action_label(key) if key else "(other)"])
-                bold = node.font(COL_NAME)
-                bold.setBold(True)
-                node.setFont(COL_NAME, bold)
-                groups[key] = node
-                totals[key] = [0, 0, 0, -1]
-            node.addChild(self._row_item(row))
-            total = totals[key]
-            total[0] += 1
-            total[1] += len(row.match.wem_ids)
-            total[2] += row.size
-            total[3] = max(total[3], row.duration)
-        for key, (count, wems, size, duration) in totals.items():
-            groups[key].setText(COL_TYPE, f"{count} rows")
-            _set_numbers(groups[key], None, wems, size, duration)
-        return groups
+            rows_by_action.setdefault(row.action, []).append(row)
+        nodes = []
+        for action in sorted(rows_by_action, key=action_sort_key):
+            action_rows = rows_by_action[action]
+            node = QTreeWidgetItem([action_label(action) or "(other)", f"{len(action_rows)} rows"])
+            bold = node.font(COLUMN_NAME)
+            bold.setBold(True)
+            node.setFont(COLUMN_NAME, bold)
+            wem_count = sum(len(row.match.wem_ids) for row in action_rows)
+            size = sum(row.size for row in action_rows)
+            duration = max(row.duration for row in action_rows)
+            _set_numbers(node, None, wem_count, size, duration)
+            node.addChildren([self._row_item(row) for row in action_rows])
+            nodes.append(node)
+        return nodes
 
     def _row_item(self, row):
-        m = row.match
-        item = QTreeWidgetItem([m.name, m.kind, "", row.language])
-        _set_numbers(item, m.hash_id, len(m.wem_ids), row.size, row.duration)
-        item.setIcon(COL_NAME, self._type_icon(row.bucket))
-        item.setData(COL_NAME, USER_ROLE, row)
-        self._set_tags(item, row.tag_text)
-        if m.wem_ids:
+        match = row.match
+        item = QTreeWidgetItem([match.name, match.kind, "", row.language])
+        _set_numbers(item, match.hash_id, len(match.wem_ids), row.size, row.duration)
+        item.setIcon(COLUMN_NAME, self._bucket_icons[row.bucket])
+        item.setData(COLUMN_NAME, DATA_ROLE, row)
+        _set_tags(item, row.tag_text)
+        if match.wem_ids:
             item.addChild(QTreeWidgetItem([_PLACEHOLDER]))
         return item
 
     def _lookup_item(self, lookup_id):
-        index = self.model.index
-        locations = index.locations_of(lookup_id)
+        locations = self.model.index.locations_of(lookup_id)
         if locations:
             item = QTreeWidgetItem([f"(wem {lookup_id})", "WEM"])
-            _set_numbers(item, lookup_id, 1, locations[0].size, index.wem_durations.get(lookup_id, -1))
-            tag_text = self.model.tags.wem_text(lookup_id)
-            self._set_tags(item, tag_text)
-            for location in locations:
-                item.addChild(self._location_item(location, lookup_id, tag_text))
-            return item
-        if lookup_id in self.model.wems_by_bank:
-            wems = sorted(self.model.wems_by_bank[lookup_id])
+            duration = self.model.index.duration_ms_by_wem_id.get(lookup_id, -1)
+            _set_numbers(item, lookup_id, 1, locations[0].size, duration)
+            _set_tags(item, self.model.tags.wem_text(lookup_id))
+            item.addChildren(self._location_items(lookup_id))
+        else:
+            wem_ids = sorted(self.model.wem_ids_by_bnk_id[lookup_id])
             item = QTreeWidgetItem([f"(bnk {lookup_id})", "BNK"])
-            _set_numbers(item, lookup_id, len(wems))
-            for wem_id in wems:
-                tag_text = self.model.tags.wem_text(wem_id)
-                for location in index.locations_of(wem_id):
-                    item.addChild(self._location_item(location, wem_id, tag_text))
-            return item
-        return None
-
-    def _location_item(self, location, wem_id, tag_text):
-        item = QTreeWidgetItem([location.label(), "wem", "", location.lang])
-        _set_numbers(item, wem_id, 0, location.size, self.model.index.wem_durations.get(wem_id, -1))
-        item.setData(COL_NAME, USER_ROLE, location)
-        self._set_tags(item, tag_text)
+            _set_numbers(item, lookup_id, len(wem_ids))
+            for wem_id in wem_ids:
+                item.addChildren(self._location_items(wem_id))
         return item
 
-    # Every wem gets its rows, since the biggest row, 28k wems on ZZZ, builds in 0.4 s.
-    def _fill_children(self, item):
+    def _location_items(self, wem_id):
+        tag_text = self.model.tags.wem_text(wem_id)
+        duration = self.model.index.duration_ms_by_wem_id.get(wem_id, -1)
+        items = []
+        for location in self.model.index.locations_of(wem_id):
+            item = QTreeWidgetItem([location.label(), "wem", "", location.language])
+            _set_numbers(item, wem_id, 0, location.size, duration)
+            item.setData(COLUMN_NAME, DATA_ROLE, location)
+            _set_tags(item, tag_text)
+            items.append(item)
+        return items
+
+    def _on_item_expanded(self, item):
+        # Every wem gets its rows, since the biggest row, 28k wems on ZZZ, builds in 0.4 s.
         started = time.time()
-        row = item.data(COL_NAME, USER_ROLE)
-        if not isinstance(row, ResultRow) or item.childCount() != 1 or item.child(0).text(COL_NAME) != _PLACEHOLDER:
+        row = item.data(COLUMN_NAME, DATA_ROLE)
+        if not isinstance(row, ResultRow) or item.childCount() != 1 or item.child(0).text(COLUMN_NAME) != _PLACEHOLDER:
             return
         item.takeChildren()
-        wem_ids = row.match.wem_ids
-        for wem_id in wem_ids:
-            tag_text = self.model.tags.wem_text(wem_id)
-            locations = self.model.index.locations_of(wem_id)
-            if not locations:
-                child = QTreeWidgetItem(["(not found in pcks)", "wem"])
-                _set_numbers(child, wem_id)
-                self._set_tags(child, tag_text)
-                item.addChild(child)
-                continue
-            for location in locations:
-                item.addChild(self._location_item(location, wem_id, tag_text))
+        for wem_id in row.match.wem_ids:
+            location_items = self._location_items(wem_id)
+            if not location_items:
+                missing_item = QTreeWidgetItem(["(not found in pcks)", "wem"])
+                _set_numbers(missing_item, wem_id)
+                _set_tags(missing_item, self.model.tags.wem_text(wem_id))
+                location_items.append(missing_item)
+            item.addChildren(location_items)
         self._sort(item)
         if os.environ.get("HSI_TIMING"):
-            print(f"[timing] expanding {len(wem_ids)} wems: {time.time() - started:.3f}s", flush=True)
+            print(f"[timing] expanding {len(row.match.wem_ids)} wems: {time.time() - started:.3f}s", flush=True)
 
-    def _set_tags(self, item, text):
-        if not text:
-            return
-        if len(text) > _TAG_TEXT_LIMIT:
-            item.setText(COL_TAGS, text[:_TAG_TEXT_LIMIT - 1] + "…")
-            item.setToolTip(COL_TAGS, text.replace("; ", "\n"))
-        else:
-            item.setText(COL_TAGS, text)
-
-    def _type_icon(self, bucket):
-        icon = self._type_icons.get(bucket)
-        if icon is None:
-            icon = type_dot(BUCKET_COLORS.get(bucket, BUCKET_COLORS["sync"]))
-            self._type_icons[bucket] = icon
-        return icon
-
-    @staticmethod
-    def item_id(item):
-        value = item.data(COL_ID, DISPLAY_ROLE)
-        return value + _ID_SHIFT if isinstance(value, int) else None
-
-    def _id_text(self, item):
-        item_id = self.item_id(item)
-        return "" if item_id is None else str(item_id)
-
-    def cell_text(self, item, column):
-        formatter = _FORMATTERS.get(column)
-        if formatter is None:
-            return item.text(column)
-        value = item.data(column, DISPLAY_ROLE)
-        return formatter(value) if isinstance(value, int) else ""
-
-    # The current item when selected, else the first selected one.
     def playback_item(self):
         item = self.currentItem()
         if item is not None and item.isSelected():
             return item
-        selected = self.selectedItems()
-        return selected[0] if selected else None
+        selected_items = self.selectedItems()
+        return selected_items[0] if selected_items else None
 
     def is_playable(self, item):
-        if item is None or self.model is None:
+        if item is None:
             return False
-        data = item.data(COL_NAME, USER_ROLE)
-        if isinstance(data, WemLocation):
-            return True
+        data = item.data(COLUMN_NAME, DATA_ROLE)
         if isinstance(data, ResultRow):
-            index = self.model.index
-            return any(wem_id in index.wem_locations or wem_id in index.external_locations
-                       for wem_id in data.match.wem_ids)
-        return item.text(COL_TYPE) in ("WEM", "BNK") and item.childCount() > 0
+            return any(self.model.index.is_located(wem_id) for wem_id in data.match.wem_ids)
+        return isinstance(data, WemLocation) or item.text(COLUMN_TYPE) in ("WEM", "BNK")
 
-    # (wem id, location) per wem, the biggest copy of each, and the position to start from.
-    # A row starts from its biggest wem, a wem row from its own copy, which may be a bank's short stub.
-    def playback_queue(self, item):
+    def playback_queue(self):
+        # (wem id, location) per wem, the biggest copy of each, and the position to start from, -1 with nothing to play.
+        # A row starts from its biggest wem, a wem row from its own copy, which may be a bank's short stub.
+        item = self.playback_item()
         if not self.is_playable(item):
             return [], -1
-        data = item.data(COL_NAME, USER_ROLE)
-        if isinstance(data, ResultRow):
-            queue = self._queue_of(data.match.wem_ids)
-            return queue, _biggest(queue)
+        data = item.data(COLUMN_NAME, DATA_ROLE)
         if isinstance(data, WemLocation):
-            wem_id = self.item_id(item)
-            parent = item.parent()
-            owner = parent.data(COL_NAME, USER_ROLE) if parent is not None else None
-            if isinstance(owner, ResultRow):
-                queue = self._queue_of(owner.match.wem_ids)
-            else:
-                queue = self._queue_of(self._child_wem_ids(parent)) if parent is not None else []
-            for position, (queued_id, _location) in enumerate(queue):
-                if queued_id == wem_id:
-                    queue[position] = (wem_id, data)
-                    return queue, position
-            return [(wem_id, data)], 0
-        queue = self._queue_of(self._child_wem_ids(item))
-        return queue, _biggest(queue)
+            queue = self._queue_of(item.parent())
+            wem_id = _item_id(item)
+            position = [queued_id for queued_id, _ in queue].index(wem_id)
+            queue[position] = (wem_id, data)
+            return queue, position
+        queue = self._queue_of(item)
+        sizes = [location.size for _, location in queue]
+        return queue, sizes.index(max(sizes))
 
-    def _queue_of(self, wem_ids):
+    def _queue_of(self, item):
+        data = item.data(COLUMN_NAME, DATA_ROLE)
+        if isinstance(data, ResultRow):
+            wem_ids = data.match.wem_ids
+        else:
+            wem_ids = [_item_id(child) for child, _ in _child_locations(item)]
         queue = []
+        queued_ids = set()
         for wem_id in wem_ids:
             locations = self.model.index.locations_of(wem_id)
-            if locations:
+            if locations and wem_id not in queued_ids:
+                queued_ids.add(wem_id)
                 queue.append((wem_id, locations[0]))
         return queue
 
-    def _child_wem_ids(self, item):
-        return list(dict.fromkeys(self.item_id(child) for child, _location in self._child_locations(item)))
-
-    # A row never expanded has no location children built yet.
-    @staticmethod
-    def _child_locations(item):
-        for i in range(item.childCount()):
-            child = item.child(i)
-            data = child.data(COL_NAME, USER_ROLE)
-            if isinstance(data, WemLocation):
-                yield child, data
-
-    @staticmethod
-    def _child_rows(item):
-        for i in range(item.childCount()):
-            data = item.child(i).data(COL_NAME, USER_ROLE)
-            if isinstance(data, ResultRow):
-                yield data
-
-    # A cheap upper bound for the button label that never touches the index.
     def selected_export_count(self):
-        total = 0
+        # A cheap upper bound for the button label that never touches the index.
+        count = 0
         for item in self.selectedItems():
-            data = item.data(COL_NAME, USER_ROLE)
+            data = item.data(COLUMN_NAME, DATA_ROLE)
             if isinstance(data, WemLocation):
-                total += 1
+                count += 1
             elif isinstance(data, ResultRow):
-                total += len(data.match.wem_ids)
+                count += len(data.match.wem_ids)
             else:
-                total += sum(1 for _ in self._child_locations(item))
-                total += sum(len(row.match.wem_ids) for row in self._child_rows(item))
-        return total
+                count += len(_child_locations(item))
+                count += sum(len(row.match.wem_ids) for row in _child_rows(item))
+        return count
 
-    # A wem row exports that exact location, a result row the biggest location of each of its wems.
     def selected_export_jobs(self):
-        if self.model is None:
-            return []
-        index = self.model.index
-        jobs, seen = [], set()
+        jobs = []
+        seen = set()
 
-        def add_location(stem, location):
+        def add_job(stem, location):
             key = (stem, location.file_path, location.offset, location.size)
             if key not in seen:
                 seen.add(key)
                 jobs.append((stem, location))
 
-        def add_row(row):
-            prefix = f"{safe_file_stem(row.match.name)}_" if row.match.name else ""
+        def add_row_jobs(row):
             for wem_id in row.match.wem_ids:
-                locations = index.locations_of(wem_id)
+                locations = self.model.index.locations_of(wem_id)
                 if locations:
-                    add_location(f"{prefix}{wem_id}", locations[0])
+                    add_job(f"{safe_file_stem(row.match.name)}_{wem_id}", locations[0])
 
         for item in self.selectedItems():
-            data = item.data(COL_NAME, USER_ROLE)
+            data = item.data(COLUMN_NAME, DATA_ROLE)
             if isinstance(data, WemLocation):
-                add_location(self._id_text(item) or "wem", data)
+                add_job(str(_item_id(item)), data)
             elif isinstance(data, ResultRow):
-                add_row(data)
+                add_row_jobs(data)
             else:
-                for child, location in self._child_locations(item):
-                    add_location(self._id_text(child) or "wem", location)
-                for row in self._child_rows(item):
-                    add_row(row)
+                for child, location in _child_locations(item):
+                    add_job(str(_item_id(child)), location)
+                for row in _child_rows(item):
+                    add_row_jobs(row)
         return jobs
 
     def selected_ids(self):
-        return [self._id_text(item) for item in self.selectedItems()]
+        ids = [_item_id(item) for item in self.selectedItems()]
+        return [str(item_id) for item_id in ids if item_id is not None]
 
     def selected_wem_ids(self):
-        out = []
+        wem_ids = []
         for item in self.selectedItems():
-            data = item.data(COL_NAME, USER_ROLE)
-            if isinstance(data, WemLocation):
-                out.append(self._id_text(item))
-            elif isinstance(data, ResultRow):
-                out.extend(str(wem_id) for wem_id in data.match.wem_ids)
+            data = item.data(COLUMN_NAME, DATA_ROLE)
+            if isinstance(data, ResultRow):
+                wem_ids += data.match.wem_ids
+            elif isinstance(data, WemLocation) or item.text(COLUMN_TYPE) == "WEM":
+                wem_ids.append(_item_id(item))
             else:
-                if item.text(COL_TYPE) == "WEM":
-                    out.append(self._id_text(item))
-                out.extend(self._id_text(child) for child, _location in self._child_locations(item))
-        return out
+                wem_ids += [_item_id(child) for child, _ in _child_locations(item)]
+        return [str(wem_id) for wem_id in wem_ids]
 
-    def selected_bank_ids(self):
-        out = []
+    def selected_bnk_ids(self):
+        bnk_ids = []
         for item in self.selectedItems():
-            data = item.data(COL_NAME, USER_ROLE)
+            data = item.data(COLUMN_NAME, DATA_ROLE)
+            locations = []
             if isinstance(data, WemLocation):
-                out.append(str(data.bnk_id or ""))
+                locations = [data]
             elif isinstance(data, ResultRow):
-                if data.match.kind == Kind.BANK:
-                    out.append(str(data.match.hash_id))
-                if self.model is not None:
-                    for wem_id in data.match.wem_ids:
-                        out.extend(str(location.bnk_id) for location in self.model.index.locations_of(wem_id)
-                                   if location.bnk_id)
-            elif item.text(COL_TYPE) == "BNK":
-                out.append(self._id_text(item))
-        return out
+                if data.match.kind == Kind.BNK:
+                    bnk_ids.append(data.match.hash_id)
+                for wem_id in data.match.wem_ids:
+                    locations += self.model.index.locations_of(wem_id)
+            elif item.text(COLUMN_TYPE) == "BNK":
+                bnk_ids.append(_item_id(item))
+            bnk_ids += [location.bnk_id for location in locations if location.bnk_id]
+        return [str(bnk_id) for bnk_id in bnk_ids]
 
     def selected_names(self):
-        out = []
-        for item in self.selectedItems():
-            data = item.data(COL_NAME, USER_ROLE)
-            out.append(data.match.name if isinstance(data, ResultRow) else item.text(COL_NAME))
-        return out
+        return [item.text(COLUMN_NAME) for item in self.selectedItems()]
 
     def selected_rows_text(self):
-        columns = range(self.columnCount())
-        return ["\t".join(self.cell_text(item, c) for c in columns) for item in self.selectedItems()]
+        lines = []
+        for item in self.selectedItems():
+            cells = []
+            for column in range(self.columnCount()):
+                value = item.data(column, DISPLAY_ROLE)
+                if column in _FORMATTERS and isinstance(value, int):
+                    cells.append(_FORMATTERS[column](value))
+                else:
+                    cells.append(item.text(column))
+            lines.append("\t".join(cells))
+        return lines
 
     def tags_of_item(self, item):
-        if self.model is None or item is None:
-            return []
-        data = item.data(COL_NAME, USER_ROLE)
+        data = item.data(COLUMN_NAME, DATA_ROLE)
         if isinstance(data, ResultRow):
             return self.model.tags.tags_of_match(data.match)
-        wem_id = self.item_id(item)
-        if isinstance(data, WemLocation) and wem_id is not None:
-            return self.model.tags.tags_of_wem(wem_id)
+        if isinstance(data, WemLocation):
+            return self.model.tags.tags_of_wem(_item_id(item))
         return []
 
 
-def _biggest(queue):
-    if not queue:
-        return -1
-    return max(range(len(queue)), key=lambda position: queue[position][1].size)
+def _set_numbers(item, item_id, wem_count=0, size=0, duration=-1):
+    # Qt sorts an empty cell above every number in a descending sort, so the blanks hold 0 or -1 instead.
+    if item_id is not None:
+        item.setData(COLUMN_ID, DISPLAY_ROLE, item_id - _ID_SHIFT)
+    item.setData(COLUMN_WEMS, DISPLAY_ROLE, wem_count)
+    item.setData(COLUMN_SIZE, DISPLAY_ROLE, size)
+    item.setData(COLUMN_DURATION, DISPLAY_ROLE, duration)
+
+
+def _set_tags(item, text):
+    if len(text) > _MAX_TAG_TEXT:
+        item.setToolTip(COLUMN_TAGS, text.replace("; ", "\n"))
+        text = text[:_MAX_TAG_TEXT - 1] + "…"
+    if text:
+        item.setText(COLUMN_TAGS, text)
+
+
+def _item_id(item):
+    shifted_id = item.data(COLUMN_ID, DISPLAY_ROLE)
+    return shifted_id + _ID_SHIFT if isinstance(shifted_id, int) else None
+
+
+def _child_locations(item):
+    locations = []
+    for i in range(item.childCount()):
+        data = item.child(i).data(COLUMN_NAME, DATA_ROLE)
+        if isinstance(data, WemLocation):
+            locations.append((item.child(i), data))
+    return locations
+
+
+def _child_rows(item):
+    rows = []
+    for i in range(item.childCount()):
+        data = item.child(i).data(COLUMN_NAME, DATA_ROLE)
+        if isinstance(data, ResultRow):
+            rows.append(data)
+    return rows

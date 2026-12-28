@@ -2,122 +2,116 @@
 
 from collections import defaultdict
 
+from src.cracking.slots import fill_slot, iter_slots
 from src.hashing import fnv1_32, fnv32_feed
 from src.model import Kind, NameMatch
 from src.vocabulary import GROUP_DOMAINS, GROUP_WRAPPERS, SYNC_TAILS, TAG_PREFIXES
 
 # Beyond this many prefixes the per-group pass costs more than it finds.
-_GROUP_PREFIX_BUDGET = 12
-_GROUP_VALUE_MAX_LEN = 40
-_TEMPLATE_TOKENS = (2, 10)
+_MAX_GROUP_PREFIXES = 12
+_MAX_GROUP_VALUE_LENGTH = 40
+_MAX_TEMPLATE_WORDS = 10
 _TEMPLATE_MIN_FILLERS = 3
 
 
-# The values of SwitchGroup_AvatarSwitchAidAttackType are AidAttack_CommonAid, AidAttack_ParryAid and so on.
-# So a group's value prefixes come from its own name, peeled one wrapper at a time.
-def group_value_prefixes(group_name):
-    stem = group_name
-    for wrapper in GROUP_WRAPPERS:
-        if stem.lower().startswith(wrapper):
-            stem = stem[len(wrapper):]
-            break
-    stems = set()
-    for candidate in (stem, stem[:-4] if stem.lower().endswith("type") else ""):
-        if not candidate:
-            continue
-        stems.add(candidate)
-        for domain in GROUP_DOMAINS:
-            if candidate.lower().startswith(domain):
-                rest = candidate[len(domain):].strip("_")
-                if rest:
-                    stems.add(rest)
-                    if rest.lower().endswith("type"):
-                        stems.add(rest[:-4])
-    return {stem + "_" for stem in stems if len(stem) > 2}
-
-
-# candidates is the harvested and online identifier pool, and the first name to hit an id keeps it.
 def crack_sync_names(index, candidates, matches, progress=None):
-    matched_ids = {m.hash_id for m in matches}
-    wanted = {sid for sid in index.sync_ids if sid not in matched_ids}
-    if not wanted:
+    # candidates is the harvested and online identifier pool, and the first name to hit an id keeps it.
+    matched_ids = {match.hash_id for match in matches}
+    wanted_ids = {sync_id for sync_id in index.kind_by_sync_id if sync_id not in matched_ids}
+    if not wanted_ids:
         return []
-    found = {}
+    name_by_sync_id = {}
 
-    def take(name, hashed):
-        if hashed in wanted and hashed not in found:
-            found[hashed] = name
+    def take(name):
+        sync_id = fnv1_32(name)
+        if sync_id in wanted_ids and sync_id not in name_by_sync_id:
+            name_by_sync_id[sync_id] = name
 
     # Encoded once, since lower().encode() over a 700k pool costs more than the hashing.
-    tails = [(candidate, candidate.lower().encode()) for candidate in candidates]
-    _tag_prefix_pass(tails, take)
-    _group_prefix_pass(index, matches, tails, wanted, found, progress)
-    sync_names = {m.name for m in matches if m.hash_id in index.sync_ids} | set(found.values())
-    _template_pass(sync_names, take)
-    _tail_word_pass(sync_names | set(found.values()), take)
-    return [NameMatch(name, index.sync_ids.get(hashed, Kind.STATE), [], hashed)
-            for hashed, name in found.items()]
-
-
-def _tag_prefix_pass(tails, take):
+    encoded_candidates = [(candidate, candidate.lower().encode()) for candidate in candidates]
     prefix_states = [(prefix, fnv32_feed(prefix.lower().encode())) for prefix in TAG_PREFIXES]
-    for candidate, tail in tails:
+    for candidate, encoded in encoded_candidates:
         for prefix, state in prefix_states:
-            take(prefix + candidate, fnv32_feed(tail, state))
+            sync_id = fnv32_feed(encoded, state)
+            if sync_id in wanted_ids and sync_id not in name_by_sync_id:
+                name_by_sync_id[sync_id] = prefix + candidate
 
+    _crack_group_values(index, matches, encoded_candidates, wanted_ids, name_by_sync_id, progress)
 
-# A prefix is tried only on its own group's values, so a 32-bit collision cannot name a stranger.
-# Only bare identifiers follow a group prefix, which halves the candidate pool.
-def _group_prefix_pass(index, matches, tails, wanted, found, progress):
-    leaves = [pair for pair in tails if "_" not in pair[0] and len(pair[0]) <= _GROUP_VALUE_MAX_LEN]
-    named_groups = {m.hash_id: m.name for m in matches if m.kind in Kind.GROUPS}
-    targets_by_prefix = defaultdict(set)
-    ranked = sorted(index.group_values.items(),
-                    key=lambda item: -len([v for v in item[1] if v in wanted]))
-    for group_id, values in ranked:
-        group_name = named_groups.get(group_id)
-        targets = {v for v in values if v in wanted} if group_name else set()
-        if not targets:
-            continue
-        for prefix in sorted(group_value_prefixes(group_name)):
-            if prefix not in targets_by_prefix and len(targets_by_prefix) >= _GROUP_PREFIX_BUDGET:
-                continue
-            targets_by_prefix[prefix] |= targets
-    for done, (prefix, targets) in enumerate(targets_by_prefix.items()):
-        if progress:
-            progress(done, len(targets_by_prefix), f"Cracking {prefix}* tags ({len(found)} found)...")
-        state = fnv32_feed(prefix.lower().encode())
-        for candidate, tail in leaves:
-            hashed = fnv32_feed(tail, state)
-            if hashed in targets and hashed not in found:
-                found[hashed] = prefix + candidate
-
-
-# A token seen in the slot of a crowded template is tried in the slot of every other template.
-def _template_pass(sync_names, take):
-    templates = defaultdict(set)
-    low_tokens, high_tokens = _TEMPLATE_TOKENS
+    sync_names = {match.name for match in matches if match.hash_id in index.kind_by_sync_id}
+    sync_names.update(name_by_sync_id.values())
+    # A word seen in the slot of a crowded template is tried in the slot of every other template.
+    words_by_template = defaultdict(set)
     for name in sorted(sync_names):
-        tokens = name.lower().split("_")
-        if low_tokens <= len(tokens) <= high_tokens:
-            for i, token in enumerate(tokens):
-                if token:
-                    templates[("_".join(tokens[:i]), "_".join(tokens[i + 1:]))].add(token)
+        if 1 <= name.count("_") < _MAX_TEMPLATE_WORDS:
+            for head, word, tail in iter_slots(name):
+                if word:
+                    words_by_template[(head, tail)].add(word)
     fillers = set()
-    for members in templates.values():
-        if len(members) >= _TEMPLATE_MIN_FILLERS:
-            fillers |= members
+    for words in words_by_template.values():
+        if len(words) >= _TEMPLATE_MIN_FILLERS:
+            fillers |= words
     fillers = sorted(fillers)
-    for (prefix, suffix), members in templates.items():
+    for (head, tail), words in words_by_template.items():
         for filler in fillers:
-            if filler in members:
-                continue
-            name = "_".join(part for part in (prefix, filler, suffix) if part)
-            take(name, fnv1_32(name))
+            if filler not in words:
+                take(fill_slot(head, filler, tail))
 
-
-def _tail_word_pass(stems, take):
-    for stem in sorted(stems):
+    sync_names.update(name_by_sync_id.values())
+    for name in sorted(sync_names):
         for tail_word in SYNC_TAILS:
-            name = f"{stem}_{tail_word}"
-            take(name, fnv1_32(name))
+            take(f"{name}_{tail_word}")
+    return [NameMatch(name, index.kind_by_sync_id[sync_id], [], sync_id) for sync_id, name in name_by_sync_id.items()]
+
+
+def _crack_group_values(index, matches, encoded_candidates, wanted_ids, name_by_sync_id, progress):
+    # A prefix is tried only on its own group's values, so a 32-bit collision cannot name a stranger.
+    group_name_by_id = {match.hash_id: match.name for match in matches if match.kind in Kind.GROUPS}
+    unnamed_groups = []
+    for group_id, value_ids in index.value_ids_by_group_id.items():
+        unnamed_value_ids = value_ids & wanted_ids
+        if group_id in group_name_by_id and unnamed_value_ids:
+            unnamed_groups.append((group_name_by_id[group_id], unnamed_value_ids))
+    unnamed_groups.sort(key=lambda group: len(group[1]), reverse=True)
+    value_ids_by_prefix = {}
+    for group_name, unnamed_value_ids in unnamed_groups:
+        for prefix in sorted(_group_value_prefixes(group_name)):
+            if prefix in value_ids_by_prefix:
+                value_ids_by_prefix[prefix] |= unnamed_value_ids
+            elif len(value_ids_by_prefix) < _MAX_GROUP_PREFIXES:
+                value_ids_by_prefix[prefix] = set(unnamed_value_ids)
+
+    # Only bare identifiers follow a group prefix, which halves the candidate pool.
+    bare_candidates = []
+    for candidate, encoded in encoded_candidates:
+        if "_" not in candidate and len(candidate) <= _MAX_GROUP_VALUE_LENGTH:
+            bare_candidates.append((candidate, encoded))
+    for done, (prefix, value_ids) in enumerate(value_ids_by_prefix.items()):
+        if progress:
+            progress(done, len(value_ids_by_prefix), f"Cracking {prefix}* tags ({len(name_by_sync_id)} found)...")
+        state = fnv32_feed(prefix.lower().encode())
+        for candidate, encoded in bare_candidates:
+            value_id = fnv32_feed(encoded, state)
+            if value_id in value_ids and value_id not in name_by_sync_id:
+                name_by_sync_id[value_id] = prefix + candidate
+
+
+def _group_value_prefixes(group_name):
+    # The values of SwitchGroup_AvatarSwitchAidAttackType are AidAttack_CommonAid, AidAttack_ParryAid and so on.
+    # So a group's value prefixes come from its own name, peeled one wrapper at a time.
+    for wrapper in GROUP_WRAPPERS:
+        if group_name.lower().startswith(wrapper):
+            group_name = group_name[len(wrapper):]
+            break
+    subjects = [group_name]
+    if group_name.lower().endswith("type"):
+        subjects.append(group_name[:-4])
+    stems = set(subjects)
+    for subject in subjects:
+        for domain in GROUP_DOMAINS:
+            if subject.lower().startswith(domain):
+                stem = subject[len(domain):].strip("_")
+                stems.add(stem)
+                if stem.lower().endswith("type"):
+                    stems.add(stem[:-4])
+    return {f"{stem}_" for stem in stems if len(stem) > 2}

@@ -1,98 +1,88 @@
-import json
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from src.config import online_cache_file
+from src.config import cache_file, read_cache, write_cache
 from src.online.fetch import (
-    fetch_audio_labels, fetch_avatar_roster, fetch_event_names, fetch_state_candidates,
-    fetch_voice_paths, fetch_zzz_music,
+    fetch_audio_labels,
+    fetch_avatar_roster,
+    fetch_event_names,
+    fetch_state_candidates,
+    fetch_voice_paths,
+    fetch_zzz_music,
 )
 from src.online.sources import source_for
 
+CACHE_KIND = "voice"
 
-# Old caches lack state_candidates and the roster until the next Update.
+
 @dataclass
 class OnlineData:
     game: str
-    label: str = ""
     updated: str = ""
     voice_paths: list = field(default_factory=list)
     names: list = field(default_factory=list)
+    # Object id -> [name, category].
     id_names: dict = field(default_factory=dict)
     state_candidates: list = field(default_factory=list)
+    # Spelling of an avatar -> the name players see.
     roster: dict = field(default_factory=dict)
-
-    @classmethod
-    def from_meta(cls, game, meta):
-        return cls(game=game,
-                   label=meta.get("label", ""),
-                   updated=meta.get("updated", ""),
-                   voice_paths=meta.get("voice_paths", []),
-                   names=meta.get("names", []),
-                   id_names=meta.get("id_names", {}),
-                   state_candidates=meta.get("state_candidates", []),
-                   roster=meta.get("avatar_names", {}))
-
-    def to_meta(self):
-        return {"game": self.game, "label": self.label, "updated": self.updated,
-                "voice_count": len(self.voice_paths), "names_count": len(self.names),
-                "labels_count": len(self.id_names), "candidates_count": len(self.state_candidates),
-                "avatar_count": len(self.roster),
-                "voice_paths": self.voice_paths, "names": self.names, "id_names": self.id_names,
-                "state_candidates": self.state_candidates, "avatar_names": self.roster}
 
 
 def has_online_cache(game):
-    return online_cache_file(game).exists()
+    return cache_file(CACHE_KIND, game).exists()
 
 
 def read_online_cache(game):
-    try:
-        meta = json.loads(online_cache_file(game).read_text(encoding="utf-8"))
-    except Exception:
+    document = read_cache(CACHE_KIND, game)
+    if document is None or "names" not in document:
         return None
-    if not isinstance(meta, dict) or "names" not in meta:
-        return None
-    return OnlineData.from_meta(game, meta)
+    # Old caches lack the last two until the next Update.
+    return OnlineData(
+        game=game,
+        updated=document.get("updated", ""),
+        voice_paths=document.get("voice_paths", []),
+        names=document["names"],
+        id_names=document.get("id_names", {}),
+        state_candidates=document.get("state_candidates", []),
+        roster=document.get("avatar_names", {}),
+    )
 
 
-# From the cache unless forced, and config is the settings dict for a source overridden there.
-def load_online_data(game, config=None, force=False, progress=None):
-    source = source_for(game, config)
-    if not source:
-        raise RuntimeError(f"no online data source configured for {game}")
+def load_online_data(game, config, force=False, progress=None):
     if not force:
         cached = read_online_cache(game)
         if cached is not None:
             return cached
-    data = download_online_data(game, source, progress)
-    cache = online_cache_file(game)
-    cache.parent.mkdir(parents=True, exist_ok=True)
-    cache.write_text(json.dumps(data.to_meta()), encoding="utf-8")
-    return data
-
-
-def download_online_data(game, source, progress=None):
-    voice_paths = sorted(set(fetch_voice_paths(game, source, progress)))
-    names, id_names, roster = set(), {}, {}
+    source = source_for(game, config)
+    data = OnlineData(game)
+    data.voice_paths = sorted(fetch_voice_paths(game, source, progress))
+    names = set()
     if source.get("music_cfg"):
-        music_names, music_ids, roster = fetch_zzz_music(source, progress)
-        names.update(music_names)
-        id_names.update(music_ids)
+        music_names, music_titles, data.roster = fetch_zzz_music(source, progress)
+        names |= music_names
+        data.id_names.update(music_titles)
     if source.get("audio_subtree"):
-        audio_names, audio_ids = fetch_audio_labels(source, progress)
-        names.update(audio_names)
-        id_names.update(audio_ids)
+        audio_names, audio_labels = fetch_audio_labels(source, progress)
+        names |= audio_names
+        data.id_names.update(audio_labels)
     if source.get("event_files") or source.get("event_subtrees"):
-        names.update(fetch_event_names(source, progress))
+        names |= fetch_event_names(source, progress)
+    data.names = sorted(names)
     # A moved table or a missing text map costs the roster only, never the rest of the update.
     if source.get("avatar_textmap"):
         try:
-            roster = fetch_avatar_roster(source, progress)
+            data.roster = fetch_avatar_roster(source, progress)
         except Exception:
-            roster = {}
-    state_candidates = fetch_state_candidates(source, progress)
-    return OnlineData(game=game, label=source.get("label", ""),
-                      updated=datetime.now().strftime("%Y-%m-%d %H:%M"),
-                      voice_paths=voice_paths, names=sorted(names), id_names=id_names,
-                      state_candidates=state_candidates, roster=roster)
+            pass
+    data.state_candidates = fetch_state_candidates(source, progress)
+    data.updated = datetime.now().strftime("%Y-%m-%d %H:%M")
+    write_cache(CACHE_KIND, game, {
+        "game": game,
+        "updated": data.updated,
+        "voice_paths": data.voice_paths,
+        "names": data.names,
+        "id_names": data.id_names,
+        "state_candidates": data.state_candidates,
+        "avatar_names": data.roster,
+    })
+    return data

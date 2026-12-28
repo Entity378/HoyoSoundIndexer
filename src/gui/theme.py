@@ -18,9 +18,14 @@ ACCENT = "#d13438"
 SELECTION = "#4a4a4a"
 HEADER = "#3a3a3a"
 
-BUCKET_COLORS = {"vo": "#4ec9b0", "sfx": "#569cd6", "music": "#c586c0",
-                 "bank": "#d7ba7d", "sync": "#9a9a9a", "all": "#d0d0d0"}
-
+BUCKET_COLORS = {
+    "all": "#d0d0d0",
+    "vo": "#4ec9b0",
+    "sfx": "#569cd6",
+    "music": "#c586c0",
+    "bnk": "#d7ba7d",
+    "sync": "#9a9a9a",
+}
 
 STYLESHEET = f"""
 QWidget {{
@@ -161,14 +166,10 @@ def type_swatch(color):
     return pixmap
 
 
-def type_dot(color):
-    return QIcon(type_swatch(color))
-
-
 def media_icon(kind, color):
-    size, ratio = 15, 2
-    pixmap = QPixmap(size * ratio, size * ratio)
-    pixmap.setDevicePixelRatio(ratio)
+    size = 15
+    pixmap = QPixmap(size * 2, size * 2)
+    pixmap.setDevicePixelRatio(2)
     pixmap.fill(QColor(0, 0, 0, 0))
     painter = QPainter(pixmap)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -201,15 +202,11 @@ def media_icon(kind, color):
     return QIcon(pixmap)
 
 
-# DWMWA_USE_IMMERSIVE_DARK_MODE has two attribute numbers across Windows builds, so both are set.
 def use_dark_titlebar(widget):
     if sys.platform != "win32":
         return
-    try:
-        handle = int(widget.winId())
-        flag = ctypes.c_int(1)
-        for attribute in (20, 19):
-            ctypes.windll.dwmapi.DwmSetWindowAttribute(handle, attribute, ctypes.byref(flag),
-                                                       ctypes.sizeof(flag))
-    except Exception:
-        pass
+    window_handle = int(widget.winId())
+    is_dark = ctypes.c_int(1)
+    # DWMWA_USE_IMMERSIVE_DARK_MODE has two attribute numbers across Windows builds, so both are set.
+    for attribute in (20, 19):
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(window_handle, attribute, ctypes.byref(is_dark), ctypes.sizeof(is_dark))

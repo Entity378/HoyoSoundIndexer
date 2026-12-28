@@ -8,27 +8,27 @@ from pathlib import Path
 
 from src.hashing import fnv64_feed
 from src.jsondoc import walk_strings
-from src.vocabulary import VO_LANGUAGE_CANDIDATES, VO_LEAF_CATEGORIES, VO_SUFFIXES
+from src.vocabulary import SPEAKER_FOLDER_PREFIX, VO_CATEGORY_FOLDERS, VO_LANGUAGE_CANDIDATES, VO_SUFFIXES
 from src.voice.paths import is_voice_file_path, voice_tail
 
-_CALIBRATION_SAMPLE = 4000
-_CALIBRATION_MAX_PREFIXES = 16
-_CRACK_MAX_PREFIXES = 48
+_CALIBRATION_SOURCES = 4000
+_CALIBRATION_MAX_PATHS = 16
+_CRACK_MAX_PATHS = 48
 _PROGRESS_EVERY_SOURCES = 2000
+_PROGRESS_EVERY_FILES = 200
 
 
-# Saved and reloaded as {"vo_prefixes": [...], "vo_sources": [...]} by --vo-out, --vo-in and the GUI.
 @dataclass
 class HarvestedVoice:
     prefixes: list = field(default_factory=list)
     sources: list = field(default_factory=list)
 
     def to_json(self):
-        return {"vo_prefixes": list(self.prefixes), "vo_sources": list(self.sources)}
+        return {"vo_prefixes": self.prefixes, "vo_sources": self.sources}
 
     @classmethod
-    def from_json(cls, doc):
-        return cls(list(doc.get("vo_prefixes", [])), list(doc.get("vo_sources", [])))
+    def from_json(cls, document):
+        return cls(document.get("vo_prefixes", []), document.get("vo_sources", []))
 
     @classmethod
     def load(cls, path):
@@ -38,143 +38,95 @@ class HarvestedVoice:
         Path(path).write_text(json.dumps(self.to_json(), indent=1), encoding="utf-8")
 
 
-# No language at all, then every candidate language in each game's path shape.
-def vo_head_candidates(languages=VO_LANGUAGE_CANDIDATES):
-    heads = [""]
-    for lang in languages:
-        heads.extend([f"{lang}/Ex/", f"{lang}\\", f"{lang}/", f"{lang}/voice/"])
-    return heads
-
-
-def vo_language_of_head(head):
-    return head.rstrip("/\\").replace("/Ex", "") or "(no language)"
-
-
-def _category_of_leaf(leaf):
-    low = leaf.rsplit("/", 1)[-1].lower()
-    for start, category in VO_LEAF_CATEGORIES:
-        if low.startswith(start):
-            return category
-    return None
-
-
-# 'VO_Galgame/Ver2_2/Vo_Belle/' -> ('vo_galgame', 'belle').
-def parse_vo_prefix(prefix):
-    parts = [part for part in prefix.strip("/").split("/") if part]
-    if not parts:
-        return None
-    category = parts[0].lower()
-    speaker = ""
-    for part in reversed(parts[1:]):
-        if part.lower().startswith("vo_"):
-            speaker = part[3:].lower()
-            break
-    return category, speaker
-
-
-def _prefix_indexes(prefixes):
-    by_category, by_speaker = defaultdict(list), defaultdict(list)
-    for prefix in prefixes:
-        parsed = parse_vo_prefix(prefix)
-        if not parsed:
-            continue
-        category, speaker = parsed
-        entry = (prefix.lower(), speaker)
-        by_category[category].append(entry)
+def crack_voice_names(voice, external_ids, progress=None):
+    # Returns {external id: hashed path without .wem}, keeping only real ids.
+    source_count = len(voice.sources)
+    if progress:
+        progress(0, source_count, "Calibrating voice path rule...")
+    prefixes_by_category, prefixes_by_speaker = defaultdict(list), defaultdict(list)
+    for prefix in voice.prefixes:
+        # VO_Galgame/Ver2_2/Vo_Belle/ is of the category vo_galgame and of the speaker belle.
+        folders = [folder for folder in prefix.lower().split("/") if folder]
+        speaker = ""
+        for folder in folders[1:]:
+            if folder.startswith(SPEAKER_FOLDER_PREFIX):
+                speaker = folder[len(SPEAKER_FOLDER_PREFIX):]
+        entry = (prefix.lower().rstrip("/"), speaker)
+        prefixes_by_category[folders[0]].append(entry)
         if speaker:
-            by_speaker[speaker].append(entry)
-    return by_category, by_speaker
+            prefixes_by_speaker[speaker].append(entry)
+
+    heads = [""]
+    for language in VO_LANGUAGE_CANDIDATES:
+        heads += [f"{language}/Ex/", f"{language}\\", f"{language}/", f"{language}/voice/"]
+    state_by_head = {head: fnv64_feed(head.lower().encode()) for head in heads}
+    hit_counts = Counter()
+    for source in voice.sources[:_CALIBRATION_SOURCES]:
+        for path in _candidate_paths(source, prefixes_by_category, prefixes_by_speaker, _CALIBRATION_MAX_PATHS):
+            for suffix in VO_SUFFIXES:
+                tail = voice_tail(path, suffix)
+                for head, state in state_by_head.items():
+                    if fnv64_feed(tail, state) in external_ids:
+                        hit_counts[(head, suffix)] += 1
+    rules = [rule for rule, _ in hit_counts.most_common()]
+    if progress:
+        shown_rules = []
+        for head, suffix in rules[:4]:
+            language = head.rstrip("/\\").replace("/Ex", "") or "(no language)"
+            shown_rules.append(language + suffix)
+        rules_text = ", ".join(shown_rules) or "none"
+        progress(0, source_count, f"Voice rule: {rules_text}")
+
+    name_by_external_id = {}
+    if not rules:
+        return name_by_external_id
+    for i, source in enumerate(voice.sources):
+        for path in _candidate_paths(source, prefixes_by_category, prefixes_by_speaker, _CRACK_MAX_PATHS):
+            for head, suffix in rules:
+                external_id = fnv64_feed(voice_tail(path, suffix), state_by_head[head])
+                if external_id in external_ids and external_id not in name_by_external_id:
+                    name_by_external_id[external_id] = head + path + suffix
+        if progress and i % _PROGRESS_EVERY_SOURCES == 0:
+            progress(i, source_count, f"Recovering voice names ({len(name_by_external_id)} found)")
+    if progress:
+        progress(source_count, source_count, f"Voice names: {len(name_by_external_id)} recovered")
+    return name_by_external_id
 
 
-# The category's prefixes naming the file's speaker, all of them when few, else any naming the speaker.
-def _candidate_paths(source, by_category, by_speaker, max_candidates):
+def _candidate_paths(source, prefixes_by_category, prefixes_by_speaker, max_paths):
     leaf = source.lower()
     if "/" in leaf or "\\" in leaf:
         return [leaf]
-    paths = []
-    category = _category_of_leaf(leaf)
-    pool = by_category.get(category) if category else None
-    if pool:
-        named = [prefix for prefix, speaker in pool if speaker and speaker in leaf]
-        paths = named or ([prefix for prefix, _speaker in pool] if len(pool) <= max_candidates else [])
-    if not paths:
-        for speaker, entries in by_speaker.items():
-            if speaker and speaker in leaf:
-                paths.extend(prefix for prefix, _speaker in entries)
-                if len(paths) >= max_candidates:
+    category_prefixes = []
+    for start, category_folder in VO_CATEGORY_FOLDERS:
+        if leaf.startswith(start):
+            category_prefixes = prefixes_by_category.get(category_folder, [])
+            break
+    prefixes = [prefix for prefix, speaker in category_prefixes if speaker and speaker in leaf]
+    if not prefixes and len(category_prefixes) <= max_paths:
+        prefixes = [prefix for prefix, _ in category_prefixes]
+    if not prefixes:
+        for speaker, entries in prefixes_by_speaker.items():
+            if speaker in leaf:
+                prefixes.extend(prefix for prefix, _ in entries)
+                if len(prefixes) >= max_paths:
                     break
-    out = []
-    for prefix in paths[:max_candidates]:
-        separator = "\\" if "\\" in prefix else "/"
-        out.append(prefix.rstrip("/\\") + separator + leaf)
-    return out
+    return [f"{prefix}/{leaf}" for prefix in prefixes[:max_paths]]
 
 
-# Which (head, suffix) pairs the game uses, found by trying them all on a sample of real ids.
-def calibrate_vo_heads(prefixes, sources, external_ids, sample=_CALIBRATION_SAMPLE,
-                       max_candidates=_CALIBRATION_MAX_PREFIXES):
-    by_category, by_speaker = _prefix_indexes(prefixes)
-    head_states = {head: fnv64_feed(head.lower().encode()) for head in vo_head_candidates()}
-    hits = Counter()
-    for source in sources[:sample]:
-        for path in _candidate_paths(source, by_category, by_speaker, max_candidates):
-            for suffix in VO_SUFFIXES:
-                tail = voice_tail(path, suffix)
-                for head, state in head_states.items():
-                    if fnv64_feed(tail, state) in external_ids:
-                        hits[(head, suffix)] += 1
-    return [combo for combo, _count in hits.most_common()], hits
-
-
-# Returns {external id: (hashed path without .wem, language)}, keeping only real ids.
-def crack_vo_names(prefixes, sources, external_ids, heads=None, progress=None,
-                   max_candidates=_CRACK_MAX_PREFIXES):
-    external_ids = set(external_ids)
-    sources = list(sources)
-    combos = heads
-    if combos is None:
-        if progress:
-            progress(0, len(sources), "Calibrating voice path rule...")
-        combos, _hits = calibrate_vo_heads(prefixes, sources, external_ids)
-        if progress:
-            found = ", ".join(f"{vo_language_of_head(h)}{s or ''}" for h, s in combos[:4]) or "none"
-            progress(0, len(sources), f"Voice rule: {found}")
-    if not combos:
-        return {}
-
-    by_category, by_speaker = _prefix_indexes(prefixes)
-    head_states = {head: fnv64_feed(head.lower().encode()) for head, _suffix in combos}
-    resolved = {}
-    total = len(sources)
-    for i, source in enumerate(sources):
-        for path in _candidate_paths(source, by_category, by_speaker, max_candidates):
-            for head, suffix in combos:
-                state = head_states.get(head)
-                if state is None:
-                    continue
-                hashed = fnv64_feed(voice_tail(path, suffix), state)
-                if hashed in external_ids and hashed not in resolved:
-                    resolved[hashed] = (head + path + suffix, vo_language_of_head(head))
-        if progress and i % _PROGRESS_EVERY_SOURCES == 0:
-            progress(i, total, f"Recovering voice names ({len(resolved)} found)")
-    if progress:
-        progress(total, total, f"Voice names: {len(resolved)} recovered")
-    return resolved
-
-
-# For games with no plaintext paths in the client: every .wem string of any field of the config files.
-def import_vo_sources(path, progress=None):
+def import_voice_sources(path, progress=None):
+    # For games with no plaintext paths in the client: every .wem string of any field of the config files.
     root = Path(path)
     files = sorted(root.rglob("*.json")) if root.is_dir() else [root]
-    found = set()
+    sources = set()
     for i, file in enumerate(files):
         try:
-            doc = json.loads(file.read_text(encoding="utf-8", errors="ignore"))
-        except Exception:
+            document = json.loads(file.read_text(encoding="utf-8", errors="ignore"))
+        except (OSError, ValueError):
             continue
-        found.update(text for text in walk_strings(doc) if is_voice_file_path(text))
-        if progress and i % 200 == 0:
-            progress(i, len(files), f"Importing voice paths ({len(found)} found)")
+        sources.update(text for text in walk_strings(document) if is_voice_file_path(text))
+        if progress and i % _PROGRESS_EVERY_FILES == 0:
+            progress(i, len(files), f"Importing voice paths ({len(sources)} found)")
     if progress:
-        progress(len(files), len(files), f"Imported {len(found)} voice paths")
-    return sorted(found)
+        progress(len(files), len(files), f"Imported {len(sources)} voice paths")
+    return sorted(sources)

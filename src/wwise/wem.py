@@ -9,38 +9,40 @@ CODEC_VORBIS = 0xFFFF
 CODEC_PTADPCM = 0x8311
 # Every Wwise Vorbis of these games keeps its setup inside a fmt chunk of this size.
 _VORBIS_FMT_SIZE = 0x42
+_VORBIS_SAMPLE_COUNT_OFFSET = 0x18
 
 
-# Milliseconds, or None for another codec or a cut header; checked against vgmstream on both codecs.
-# Vorbis stores its sample count in the fmt extension, and a PTADPCM frame decodes (size - 4) * 2 samples.
-def wem_duration_ms(head):
-    if head[:4] == b"RIFF":
+def wem_duration_ms(header):
+    # Checked against vgmstream on both codecs, and None for another codec or a cut header.
+    if header[:4] == b"RIFF":
         order = "<"
-    elif head[:4] == b"RIFX":
+    elif header[:4] == b"RIFX":
         order = ">"
     else:
         return None
-    fmt, fmt_size, data_size = None, 0, None
-    pos = 12
-    while pos + 8 <= len(head):
-        tag = head[pos:pos + 4]
-        size = struct.unpack_from(order + "I", head, pos + 4)[0]
+    fmt_offset, fmt_size, data_size = None, 0, None
+    position = 12
+    while position + 8 <= len(header):
+        tag = header[position:position + 4]
+        chunk_size = struct.unpack_from(f"{order}I", header, position + 4)[0]
         if tag == b"fmt ":
-            fmt, fmt_size = pos + 8, size
+            fmt_offset, fmt_size = position + 8, chunk_size
         elif tag == b"data":
-            data_size = size
+            data_size = chunk_size
             break
-        pos += 8 + size
-    if fmt is None or fmt + 16 > len(head):
+        position += 8 + chunk_size
+    if fmt_offset is None or fmt_offset + 16 > len(header):
         return None
-    codec, channels, rate, _byte_rate, block_align = struct.unpack_from(order + "HHIIH", head, fmt)
-    if not channels or not rate:
+    codec, channels, sample_rate, _, block_align = struct.unpack_from(f"{order}HHIIH", header, fmt_offset)
+    if not channels or not sample_rate:
         return None
-    if codec == CODEC_VORBIS and fmt_size == _VORBIS_FMT_SIZE and fmt + 0x1C <= len(head):
-        samples = struct.unpack_from(order + "I", head, fmt + 0x18)[0]
+    sample_count_offset = fmt_offset + _VORBIS_SAMPLE_COUNT_OFFSET
+    if codec == CODEC_VORBIS and fmt_size == _VORBIS_FMT_SIZE and sample_count_offset + 4 <= len(header):
+        sample_count = struct.unpack_from(f"{order}I", header, sample_count_offset)[0]
     elif codec == CODEC_PTADPCM and data_size is not None and block_align >= channels * 6:
-        frame = block_align // channels
-        samples = data_size // block_align * (frame - 4) * 2
+        # Of the bytes a frame holds per channel, 4 are its header and each other one decodes to 2 samples.
+        frame_size = block_align // channels
+        sample_count = data_size // block_align * (frame_size - 4) * 2
     else:
         return None
-    return samples * 1000 // rate
+    return sample_count * 1000 // sample_rate

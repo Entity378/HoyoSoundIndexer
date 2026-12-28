@@ -1,13 +1,12 @@
 from PyQt6.QtCore import Qt, pyqtSignal
-from PyQt6.QtWidgets import (
-    QCheckBox, QFrame, QHBoxLayout, QLabel, QPushButton, QSlider, QStyle, QVBoxLayout,
-)
+from PyQt6.QtWidgets import QCheckBox, QFrame, QHBoxLayout, QLabel, QPushButton, QSlider, QStyle, QVBoxLayout
 
 from src.gui.theme import type_swatch
 
 
-# Re-applies the stylesheet after a dynamic property changed, for the [on="true"] selectors.
-def repolish(widget):
+def set_style_property(widget, name, value):
+    # A dynamic property needs the stylesheet applied again, for the [on="true"] selectors.
+    widget.setProperty(name, value)
     widget.style().unpolish(widget)
     widget.style().polish(widget)
 
@@ -21,20 +20,21 @@ def format_count(count):
     return f"{count:,}" if count > 0 else ""
 
 
-# Binary units, the way Windows Explorer counts them.
 def format_size(size):
     if size <= 0:
         return ""
     if size < 1024:
         return f"{size} B"
-    for unit in ("KB", "MB", "GB"):
-        size /= 1024
-        if size < 1024 or unit == "GB":
+    size /= 1024
+    for unit in ("KB", "MB"):
+        if size < 1024:
             return f"{size:.1f} {unit}"
+        size /= 1024
+    return f"{size:.1f} GB"
 
 
-# Tenths of a second, since most sound effects last less than one.
 def format_duration(ms):
+    # Tenths of a second, since most sound effects last less than one.
     if ms < 0:
         return ""
     minutes, tenths = divmod(ms // 100, 600)
@@ -47,14 +47,13 @@ def rail_header(text):
     return label
 
 
-# A click on the track jumps to that point, and dragging then continues as usual.
 class ClickSlider(QSlider):
     clickedValue = pyqtSignal(int)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton and self.maximum() > self.minimum():
-            value = QStyle.sliderValueFromPosition(
-                self.minimum(), self.maximum(), int(event.position().x()), self.width())
+            click_x = int(event.position().x())
+            value = QStyle.sliderValueFromPosition(self.minimum(), self.maximum(), click_x, self.width())
             self.setValue(value)
             self.clickedValue.emit(value)
         super().mousePressEvent(event)
@@ -76,11 +75,11 @@ class FacetRow(QFrame):
         dot = QLabel()
         dot.setPixmap(type_swatch(color))
         dot.setFixedWidth(9)
-        self.count_label = QLabel("")
-        self.count_label.setObjectName("facetCount")
         row.addWidget(dot)
         row.addWidget(QLabel(text))
         row.addStretch(1)
+        self.count_label = QLabel("")
+        self.count_label.setObjectName("facetCount")
         row.addWidget(self.count_label)
 
     def mouseReleaseEvent(self, event):
@@ -88,48 +87,45 @@ class FacetRow(QFrame):
             self.clicked.emit(self.key)
 
     def set_active(self, active):
-        self.setProperty("on", bool(active))
-        repolish(self)
+        set_style_property(self, "on", active)
 
-    def set_count(self, total, usable):
-        self.count_label.setText(f"{total:,}" if total else "")
+    def set_count(self, count, usable):
+        self.count_label.setText(format_count(count))
         self.setEnabled(usable)
-        self.setProperty("off", not usable)
-        repolish(self)
+        set_style_property(self, "off", not usable)
 
 
 class SourceBox(QFrame):
-    def __init__(self, title, tag_text="", button_text=None):
+    def __init__(self, title, tag_text="", button_text=""):
         super().__init__()
         self.setObjectName("sourceBox")
         self.setProperty("on", False)
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(8, 5, 8, 6)
-        outer.setSpacing(4)
+        column = QVBoxLayout(self)
+        column.setContentsMargins(8, 5, 8, 6)
+        column.setSpacing(4)
 
-        top = QHBoxLayout()
-        top.setSpacing(6)
+        top_row = QHBoxLayout()
+        top_row.setSpacing(6)
         self.check = QCheckBox(title)
+        self.check.toggled.connect(self._on_toggled)
+        top_row.addWidget(self.check)
+        top_row.addStretch(1)
         self.tag = QLabel(tag_text)
         self.tag.setObjectName("sourceTag")
-        top.addWidget(self.check)
-        top.addStretch(1)
-        top.addWidget(self.tag)
-        outer.addLayout(top)
+        top_row.addWidget(self.tag)
+        column.addLayout(top_row)
 
-        bottom = QHBoxLayout()
-        bottom.setSpacing(6)
+        bottom_row = QHBoxLayout()
+        bottom_row.setSpacing(6)
         self.value = QLabel("—")
         self.value.setObjectName("sourceValue")
-        bottom.addWidget(self.value, 1)
+        bottom_row.addWidget(self.value, 1)
         self.button = None
         if button_text:
             self.button = QPushButton(button_text)
             self.button.setMaximumHeight(22)
-            bottom.addWidget(self.button)
-        outer.addLayout(bottom)
-        self.check.toggled.connect(self._paint)
+            bottom_row.addWidget(self.button)
+        column.addLayout(bottom_row)
 
-    def _paint(self, on):
-        self.setProperty("on", bool(on))
-        repolish(self)
+    def _on_toggled(self, checked):
+        set_style_property(self, "on", checked)

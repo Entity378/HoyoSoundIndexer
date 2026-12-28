@@ -1,37 +1,38 @@
 # The words the indexer reasons with: name grammar, recovered names, characters, prefixes, voice paths.
-# Algorithms and tuning numbers stay next to the code that uses them.
 
 import re
 
 # Verbs stripped from an event name before its tokens are recombined.
 NAME_VERBS = ("play_", "set_state_", "set_", "stop_", "mute_")
-# Tokens too generic to seed a candidate.
 NAME_SKIP_TOKENS = ("play", "stop", "mute", "pause", "resume", "set")
 # A name ending in one half suggests a sibling ending in the other.
-NAME_PAIRS = (("start", "end"), ("open", "close"), ("on", "off"), ("in", "out"),
-              ("good", "bad"), ("yes", "no"), ("enter", "exit"), ("first", "last"))
-# Tails glued to every known sync stem: words the games append, then 00-30 and 0-10.
-SYNC_TAIL_WORDS = ("yes", "no", "on", "off", "true", "false", "a", "b", "c", "start", "end",
-                   "in", "out", "normal", "none", "good", "bad", "perfect")
-SYNC_TAILS = (SYNC_TAIL_WORDS
-              + tuple(f"{n:02d}" for n in range(31))
-              + tuple(str(n) for n in range(11)))
+NAME_PAIRS = (
+    ("start", "end"), ("open", "close"), ("on", "off"), ("in", "out"),
+    ("good", "bad"), ("yes", "no"), ("enter", "exit"), ("first", "last"),
+)
+_SYNC_TAIL_WORDS = (
+    "yes", "no", "on", "off", "true", "false", "a", "b", "c", "start", "end",
+    "in", "out", "normal", "none", "good", "bad", "perfect",
+)
+_SYNC_TAIL_NUMBERS = tuple(f"{number:02d}" for number in range(31)) + tuple(str(number) for number in range(11))
+# The games append these to a sync's name.
+SYNC_TAILS = _SYNC_TAIL_WORDS + _SYNC_TAIL_NUMBERS
 # Glued in front of every candidate, since names like BGM_Combat exist only as code-side concatenations.
 TAG_PREFIXES = ("State_", "StateGroup_", "BGM_", "Music_", "Switch_", "SwitchGroup_")
 # The boilerplate around a group's subject, matched lowercase: SwitchGroup_AvatarSwitchAidAttackType.
 GROUP_WRAPPERS = ("switchgroup_", "stategroup_", "switch_", "state_")
 GROUP_DOMAINS = ("avatarswitch", "avatar", "monster", "char", "vo")
-# States that only pad a music branch label.
 FILLER_STATE_NAMES = ("none", "false", "true", "state_false", "state_true", "switch_idle")
 
-# Reverse engineered by hand: the {} slot is refilled with every filler of the family.
-KNOWN_EVENT_TEMPLATES = ("play_vo_char_{}_charconfirm",)
+# Prefix and suffix of a family found by hand, whose slot is refilled with every filler of the prefix.
+KNOWN_EVENT_TEMPLATES = (("play_vo_char", "charconfirm"),)
 # Sync names the game code composes at runtime, recovered by hand.
 # state_battle_speed is HSR's combat speed toggle, whose Double_Speed branch holds sped-up battle VO.
-KNOWN_SYNC_NAMES = ("vo_charconfirm", "vo_charconfirm_yes", "vo_charconfirm_no",
-                    "shot1", "shot2", "state_crazytime", "farfromboss_state", "qte_state",
-                    "state_battle_speed", "normal_speed", "double_speed", "none")
-
+KNOWN_SYNC_NAMES = (
+    "vo_charconfirm", "vo_charconfirm_yes", "vo_charconfirm_no",
+    "shot1", "shot2", "state_crazytime", "farfromboss_state", "qte_state",
+    "state_battle_speed", "normal_speed", "double_speed", "none",
+)
 
 # ZZZ event families with a character slot, matched on lowercase names: play_vo_char_<agent>_<action>.
 CHARACTER_SLOT_PATTERNS = (
@@ -158,7 +159,6 @@ GI_VO_ACTIONS = (
     ("explore_superjump", "Superjump"),
 )
 
-# Comma separated, as the CLI takes them.
 DEFAULT_HARVEST_PREFIXES = "play,vo,stop,state,sfx,pause,resume,mute,trigger"
 # HSR names its events Ev_ instead of Play_.
 HARVEST_PREFIXES_BY_GAME = {"SR": "ev,play,vo,stop,state,sfx,music,amb,mute,trigger"}
@@ -168,10 +168,10 @@ VO_CATEGORIES = (
     "Accompany", "Activity", "Breath", "Bubble", "Chat", "ChatPlus", "Chessboard", "Cinema",
     "Clue", "Comic", "Gal", "Galgame", "Level", "Maincity", "Maincity_NPC", "Maincity_ShopNpc",
     "Message", "Ongoing", "OngoingAntique", "OngoingCinema", "OngoingLevel", "OngoingMainCity",
-    "Tips", "TL", "VoiceOnly", "NPC", "MainCity", "Timeline", "GalGame",
+    "Tips", "TL", "VoiceOnly", "NPC", "Timeline",
 )
-# Start of a file name -> its category folder, the longer starts tried before the shorter ones.
-VO_LEAF_CATEGORIES = (
+# Start of a file name and its category folder, the longer starts before the shorter ones.
+VO_CATEGORY_FOLDERS = (
     ("galgame_", "vo_galgame"), ("comic_", "vo_comic"), ("chatplus_", "vo_chatplus"),
     ("timeline_", "vo_tl"), ("vo_cs", "vo_tl"), ("bubble", "vo_bubble"),
     ("vo_npc_", "vo_bubble"), ("cinema", "vo_cinema"), ("ongoingcinema_", "vo_cinema"),
@@ -188,8 +188,8 @@ VO_LANGUAGE_CANDIDATES = (
 # Protagonist lines carry _m or _f suffixes.
 VO_SUFFIXES = ("", "_m", "_f")
 # Language folders for the online hash rule, where extra values do no harm.
-VO_ONLINE_LANGS = {
-    "GI": ["English(US)", "Japanese", "Chinese", "Korean"],
-    "SR": ["English", "Chinese", "Japanese", "Korean"],
-    "ZZZ": ["English(EN)", "Japanese(JP)", "Chinese", "Korean"],
+VO_ONLINE_LANGUAGES = {
+    "GI": ("English(US)", "Japanese", "Chinese", "Korean"),
+    "SR": ("English", "Chinese", "Japanese", "Korean"),
+    "ZZZ": ("English(EN)", "Japanese(JP)", "Chinese", "Korean"),
 }

@@ -9,107 +9,94 @@ _PROGRESS_EVERY_NAMES = 2000
 _ABSENT_EVENT_MIN_FAMILY = 3
 
 
-# Syncs and named objects are tried only for names nothing else claimed.
 def match_names(names, index, progress=None):
     matches = []
     unmatched = []
-    event_ids = set(index.event_actions) | set(index.dialogue_children)
-    total = len(names)
     for i, name in enumerate(names):
-        h32 = fnv1_32(name)
-        h64 = fnv1_64(name)
-        found = False
-        if h32 in event_ids:
-            kind = Kind.EVENT if h32 in index.event_actions else Kind.DIALOGUE_EVENT
-            matches.append(NameMatch(name, kind, sorted(index.wems_for_event(h32)), h32))
-            found = True
-        if h32 in index.bank_ids:
-            matches.append(NameMatch(name, Kind.BANK, [], h32))
-            found = True
-        if h32 in index.wem_locations:
-            matches.append(NameMatch(name, Kind.DIRECT_WEM, [h32], h32))
-            found = True
-        external_id = _external_id(name, h64, index)
-        if external_id is not None:
+        match_count = len(matches)
+        name_hash = fnv1_32(name)
+        if name_hash in index.action_ids_by_event_id or name_hash in index.node_ids_by_dialogue_event_id:
+            matches.append(event_match(index, name, name_hash))
+        if name_hash in index.bnk_ids:
+            matches.append(NameMatch(name, Kind.BNK, [], name_hash))
+        if name_hash in index.locations_by_wem_id:
+            matches.append(NameMatch(name, Kind.DIRECT_WEM, [name_hash], name_hash))
+        external_id = fnv1_64(name)
+        if external_id not in index.locations_by_external_id and not name.lower().endswith(".wem"):
+            # An exported voice name is its path without the extension.
+            external_id = fnv64_feed(b".wem", external_id)
+        if external_id in index.locations_by_external_id:
             matches.append(NameMatch(name, Kind.EXTERNAL, [external_id], external_id))
-            found = True
-        if not found:
-            kind = index.sync_ids.get(h32) or index.named_objects.get(h32)
+        # Syncs and named objects are tried only for names nothing else claimed.
+        if len(matches) == match_count:
+            kind = index.kind_by_sync_id.get(name_hash) or index.kind_by_named_object_id.get(name_hash)
             if kind:
-                matches.append(NameMatch(name, kind, [], h32))
-                found = True
-        if not found:
-            unmatched.append(name)
+                matches.append(NameMatch(name, kind, [], name_hash))
+            else:
+                unmatched.append(name)
         if progress and i % _PROGRESS_EVERY_NAMES == 0:
-            progress(i, total, "Matching names...")
+            progress(i, len(names), "Matching names...")
     return matches, unmatched
 
 
-# An exported voice name is its path without the extension, so its id is the hash of path + ".wem".
-def _external_id(name, h64, index):
-    if h64 in index.external_locations:
-        return h64
-    if name.lower().endswith(".wem"):
-        return None
-    with_extension = fnv64_feed(b".wem", h64)
-    return with_extension if with_extension in index.external_locations else None
+def event_match(index, name, event_id):
+    kind = Kind.EVENT if event_id in index.action_ids_by_event_id else Kind.DIALOGUE_EVENT
+    return NameMatch(name, kind, index.wem_ids_of_object(event_id), event_id)
 
 
-# Online id tables name objects whose id is not a name hash, like GI's music segments.
 def match_online_labels(id_names, index):
-    out = []
+    # Online id tables name objects whose id is not a name hash, like GI's music segments.
+    matches = []
     for key, entry in id_names.items():
-        try:
-            oid = int(key)
-        except (TypeError, ValueError):
+        if not key.isdecimal():
             continue
-        if oid not in index.event_actions and oid not in index.object_ids:
+        object_id = int(key)
+        if object_id not in index.action_ids_by_event_id and object_id not in index.object_ids:
             continue
-        name, category = entry if isinstance(entry, list) and len(entry) == 2 else (entry, "Audio")
-        if isinstance(name, str) and name and isinstance(category, str):
-            out.append(NameMatch(name, category, index.wems_for_object(oid), oid))
-    return out
+        name, category = entry
+        matches.append(NameMatch(name, category, index.wem_ids_of_object(object_id), object_id))
+    return matches
 
 
-# Events the game's files name though no bank holds them, like HSR's Ev_sfx_avatar_MazeSkill_Tribbie.
-# A harvest also reads random text as names (EV_xh2), and no family of real events opens like that.
 def absent_event_matches(matches, unmatched):
-    families = Counter(_opening(m.name) for m in matches if m.kind in Kind.EVENTS)
-    absent = {}
+    # Events the game's files name though no bank holds them, like HSR's Ev_sfx_avatar_MazeSkill_Tribbie.
+    # A harvest also reads random text as names (EV_xh2), and no family of real events opens like that.
+    family_sizes = Counter()
+    for match in matches:
+        if match.kind in Kind.EVENTS:
+            family_sizes[_opening_words(match.name)] += 1
+    name_by_hash = {}
     for name in unmatched:
-        opening, rest = _opening(name), name.split("_")[2:]
+        opening = _opening_words(name)
+        if opening[0] not in EVENT_VERB_WORDS or family_sizes[opening] < _ABSENT_EVENT_MIN_FAMILY:
+            continue
         # A name cut at a runtime slot stops at its family or at an underscore, as Ev_vo_monster_Appear_ does.
-        if (opening[0] in EVENT_VERB_WORDS and families[opening] >= _ABSENT_EVENT_MIN_FAMILY
-                and rest and rest[-1]):
-            absent.setdefault(fnv1_32(name), name)
-    return [NameMatch(name, Kind.ABSENT_EVENT, [], hashed) for hashed, name in absent.items()]
+        if name.count("_") < 2 or name.endswith("_"):
+            continue
+        name_hash = fnv1_32(name)
+        if name_hash not in name_by_hash:
+            name_by_hash[name_hash] = name
+    return [NameMatch(name, Kind.ABSENT_EVENT, [], name_hash) for name_hash, name in name_by_hash.items()]
 
 
-def _opening(name):
+def _opening_words(name):
     return tuple(name.lower().split("_")[:2])
 
 
-# State rows get the wems their id selects, so searching a state lands on a playable row.
 def attach_sync_wems(index, matches):
-    if not index.sync_wems:
-        return
-    for m in matches:
-        if not m.wem_ids and m.kind in Kind.SYNCS and m.hash_id in index.sync_wems:
-            m.wem_ids = sorted(index.sync_wems[m.hash_id])
+    # State rows get the wems their id selects, so searching a state lands on a playable row.
+    for match in matches:
+        if not match.wem_ids and match.kind in Kind.SYNCS and match.hash_id in index.wem_ids_by_sync_id:
+            match.wem_ids = sorted(index.wem_ids_by_sync_id[match.hash_id])
 
 
-# The first row of a (kind, id) wins, so the order the pipeline appends in decides the name kept.
 def dedupe_matches(matches):
+    # The first row of a (kind, id) wins, so the order the pipeline appends in decides the name kept.
     seen = set()
-    unique = []
-    for m in matches:
-        key = (m.kind, m.hash_id)
+    unique_matches = []
+    for match in matches:
+        key = (match.kind, match.hash_id)
         if key not in seen:
             seen.add(key)
-            unique.append(m)
-    return unique
-
-
-def prune_unmatched(matches, unmatched):
-    resolved = {m.name for m in matches}
-    return [name for name in unmatched if name not in resolved]
+            unique_matches.append(match)
+    return unique_matches

@@ -1,8 +1,10 @@
-# Readers for the HIRC objects the indexer needs.
 # Layouts shift across Wwise versions, so most readers probe and validate instead of trusting offsets.
+# Each reader takes the HIRC bytes with the offset right after an object's id and the object's end.
 
 import struct
 from typing import NamedTuple
+
+from src.model import Kind
 
 HIRC_STATE = 0x01
 HIRC_SOUND = 0x02
@@ -25,8 +27,8 @@ HIRC_AUX_BUS = 0x12
 HIRC_AUDIO_DEVICE = 0x15
 
 # Objects whose id is the hash of their name, unlike containers and sounds.
-NAMED_OBJECT_TYPES = {
-    HIRC_STATE: "State",
+KIND_BY_NAMED_OBJECT_TYPE = {
+    HIRC_STATE: Kind.STATE,
     HIRC_AUDIO_BUS: "Bus",
     HIRC_AUX_BUS: "Aux bus",
     HIRC_FX_SHARESET: "FX share set",
@@ -38,11 +40,10 @@ CONTAINER_TYPES = {HIRC_RANSEQ, HIRC_SWITCH, HIRC_ACTORMIXER, HIRC_LAYER}
 MUSIC_NODE_TYPES = {HIRC_MUSIC_SEGMENT, HIRC_MUSIC_SWITCH, HIRC_MUSIC_RANSEQ}
 
 ACTION_SET_STATE = 18
-ACTION_SET_GAME_PARAM = 19
-ACTION_RESET_GAME_PARAM = 20
+ACTION_SET_GAME_PARAMETER = 19
+ACTION_RESET_GAME_PARAMETER = 20
 ACTION_SET_SWITCH = 25
 ACTION_TRIGGER = 29
-
 ACTION_TYPE_NAMES = {
     1: "Stop", 2: "Pause", 3: "Resume", 4: "Play", 5: "PlayAndContinue",
     6: "Mute", 7: "Unmute", 8: "SetPitch", 9: "ResetPitch", 10: "SetVolume",
@@ -56,367 +57,349 @@ ACTION_TYPE_NAMES = {
     34: "ResetPlaylist", 48: "ResetHighPassFilter",
 }
 
-# AkBankSourceData: pluginID(4) streamType(1) sourceID(4) mediaSize(4) sourceBits(1).
+GROUP_TYPE_SWITCH = 0
+SOURCE_PLUGIN_TYPE = 2
+# AkBankSourceData is pluginID(4) streamType(1) sourceID(4) mediaSize(4) sourceBits(1).
 SOURCE_DATA_SIZE = 14
-# AkTrackSrcInfo: trackID(4) sourceID(4) eventID(4) and four doubles.
-TRACK_SRC_INFO_SIZE = 44
-# Counts beyond these limits mean a field is not what the parser assumes.
+# AkTrackSrcInfo is trackID(4) sourceID(4) eventID(4) and four doubles.
+TRACK_SOURCE_INFO_SIZE = 44
+# A tree node is key(4), audio node or child index and count(4), weight(2), probability(2).
+TREE_NODE_SIZE = 12
+# A SwitchCntr ends with params of one of these sizes.
+SWITCH_PARAM_SIZES = (14, 18)
+# Counts beyond these limits mean a field is not what the reader assumes.
 _MAX_EVENT_ACTIONS = 1000
 _MAX_PARENT_FX = 32
 _MAX_TRACK_SOURCES = 100
-_MAX_TRACK_PLAYLIST = 500
-_MAX_TRACK_CLIPS = 200
-_MAX_CLIP_POINTS = 10000
+_MAX_TRACK_CLIPS = 500
+_MAX_TRACK_AUTOMATIONS = 200
+_MAX_AUTOMATION_POINTS = 10000
 _MAX_TREE_DEPTH_DIALOGUE = 16
 _MAX_TREE_DEPTH_MUSIC = 8
 _MAX_SWITCH_ENTRIES = 4096
-# A tree node is key(4), audio node or child index and count(4), weight(2), probability(2).
-TREE_NODE_SIZE = 12
+_MAX_PLUGIN_PARAMS_SIZE = 0x10000
 # A candidate music tree needs this share of its leaves pointing at known objects.
 _MUSIC_TREE_MIN_VALID_LEAVES = 0.7
-# A SwitchCntr ends with params of one of these sizes.
-SWITCH_PARAM_SIZES = (14, 18)
 
 # Offset of DirectParentID in NodeBaseParams without FX, and the size of an FX entry, per layout.
-# calibrate_parent_variant picks the layout that fits the scanned data.
 PARENT_VARIANTS = {"bus7": (7, 7), "bus6": (6, 7), "flat2": (2, 6)}
 
 
 class Action(NamedTuple):
     type: int
-    target: int
+    target_id: int
 
 
-# Group type 0 is a switch group and 1 a state group; assignments map values to child nodes.
 class SwitchContainer(NamedTuple):
     group_type: int
     group_id: int
-    assignments: dict
+    node_ids_by_value_id: dict
 
 
-# One group per level, and each leaf is (one key per level, selected audio node or 0).
 class DecisionTree(NamedTuple):
-    groups: tuple
+    # One group per level, and each leaf is (one value id per level, selected node id or 0).
+    group_ids: tuple
     group_types: tuple
     leaves: list
 
 
-# Yields (type, id, payload start, end), the payload starting right after the id.
-def iter_hirc_objects(raw):
-    if len(raw) < 4:
+def iter_hirc_objects(hirc_bytes):
+    # Yields (type, id, offset right after the id, end).
+    size = len(hirc_bytes)
+    if size < 4:
         return
-    count = struct.unpack_from("<I", raw, 0)[0]
-    pos = 4
-    seen = 0
-    total = len(raw)
-    while seen < count and pos + 9 <= total:
-        otype = raw[pos]
-        osize = struct.unpack_from("<I", raw, pos + 1)[0]
-        start = pos + 5
-        end = start + osize
-        if end > total or osize < 4:
+    object_count = struct.unpack_from("<I", hirc_bytes, 0)[0]
+    position = 4
+    for _ in range(object_count):
+        if position + 9 > size:
             break
-        oid = struct.unpack_from("<I", raw, start)[0]
-        yield otype, oid, start + 4, end
-        pos = end
-        seen += 1
+        object_type, object_size, object_id = struct.unpack_from("<BII", hirc_bytes, position)
+        end = position + 5 + object_size
+        if end > size or object_size < 4:
+            break
+        yield object_type, object_id, position + 9, end
+        position = end
 
 
-# The action count is a varint or a u32 depending on the Wwise version.
-# Whichever one closes exactly on the object end is taken.
-def parse_event_actions(raw, p, end):
-    if p >= end:
-        return []
-    q = p
+def parse_event_actions(hirc_bytes, offset, end):
+    # The action count is a varint or a u32 depending on the Wwise version.
+    # Whichever one closes exactly on the object end is taken.
     count = 0
-    shift = 0
-    complete = False
-    while q < end and shift < 32:
-        byte = raw[q]
-        count |= (byte & 0x7F) << shift
-        q += 1
-        if not byte & 0x80:
-            complete = True
+    position = offset
+    for shift in range(0, 32, 7):
+        if position >= end:
             break
-        shift += 7
-    if complete and q + count * 4 == end and count < _MAX_EVENT_ACTIONS:
-        return list(struct.unpack_from(f"<{count}I", raw, q)) if count else []
-    if p + 4 <= end:
-        count = struct.unpack_from("<I", raw, p)[0]
-        if p + 4 + count * 4 == end and count < _MAX_EVENT_ACTIONS:
-            return list(struct.unpack_from(f"<{count}I", raw, p + 4))
+        byte = hirc_bytes[position]
+        count |= (byte & 0x7F) << shift
+        position += 1
+        if not byte & 0x80:
+            if position + count * 4 == end and count < _MAX_EVENT_ACTIONS:
+                return list(struct.unpack_from(f"<{count}I", hirc_bytes, position))
+            break
+    if offset + 4 <= end:
+        count = struct.unpack_from("<I", hirc_bytes, offset)[0]
+        if offset + 4 + count * 4 == end and count < _MAX_EVENT_ACTIONS:
+            return list(struct.unpack_from(f"<{count}I", hirc_bytes, offset + 4))
     return []
 
 
-def parse_action(raw, p, end):
-    if p + 6 > end:
+def parse_action(hirc_bytes, offset, end):
+    if offset + 6 > end:
         return None
-    return Action(raw[p + 1], struct.unpack_from("<I", raw, p + 2)[0])
+    _, action_type, target_id = struct.unpack_from("<BBI", hirc_bytes, offset)
+    return Action(action_type, target_id)
 
 
-# SetState and SetSwitch end with the group and value ids, after the property and modifier lists.
-def parse_action_syncs(raw, p, end, action):
+def parse_action_syncs(hirc_bytes, offset, end, action):
+    # SetState and SetSwitch end with the group and value ids, after the property and modifier lists.
     if action.type == ACTION_TRIGGER:
-        return [(action.target, "Trigger")] if action.target else []
-    if action.type in (ACTION_SET_GAME_PARAM, ACTION_RESET_GAME_PARAM):
-        return [(action.target, "Game parameter")] if action.target else []
+        return [(action.target_id, Kind.TRIGGER)]
+    if action.type in (ACTION_SET_GAME_PARAMETER, ACTION_RESET_GAME_PARAMETER):
+        return [(action.target_id, Kind.GAME_PARAMETER)]
     if action.type not in (ACTION_SET_STATE, ACTION_SET_SWITCH):
         return []
-    q = p + 7
-    if q >= end:
+    position = offset + 7
+    for entry_size in (5, 9):
+        if position >= end:
+            return []
+        position += 1 + hirc_bytes[position] * entry_size
+    if position + 8 > end:
         return []
-    q += 1 + raw[q] * 5
-    if q >= end:
-        return []
-    q += 1 + raw[q] * 9
-    if q + 8 > end:
-        return []
-    group, value = struct.unpack_from("<II", raw, q)
+    group_id, value_id = struct.unpack_from("<II", hirc_bytes, position)
     if action.type == ACTION_SET_STATE:
-        return [(group, "State group"), (value, "State")]
-    return [(group, "Switch group"), (value, "Switch")]
+        return [(group_id, Kind.STATE_GROUP), (value_id, Kind.STATE)]
+    return [(group_id, Kind.SWITCH_GROUP), (value_id, Kind.SWITCH)]
 
 
-# Returns (wem id, offset of the NodeBaseParams), the offset None when a plugin block hides it.
-def parse_sound(raw, p, end):
-    if p + SOURCE_DATA_SIZE > end:
+def parse_sound(hirc_bytes, offset, end):
+    # Returns (wem id, offset of the NodeBaseParams), the offset None when a plugin block hides it.
+    if offset + SOURCE_DATA_SIZE > end:
         return None
-    plugin = struct.unpack_from("<I", raw, p)[0]
-    source_id = struct.unpack_from("<I", raw, p + 5)[0]
-    q = p + SOURCE_DATA_SIZE
-    if plugin & 0xF == 2:
-        if q + 4 > end:
-            return source_id, None
-        params_size = struct.unpack_from("<I", raw, q)[0]
-        q += 4
-        if params_size < 0x10000:
-            q += params_size
-    return source_id, q
+    plugin_id, _, wem_id = struct.unpack_from("<IBI", hirc_bytes, offset)
+    params_offset = offset + SOURCE_DATA_SIZE
+    if plugin_id & 0xF == SOURCE_PLUGIN_TYPE:
+        if params_offset + 4 > end:
+            return wem_id, None
+        plugin_params_size = struct.unpack_from("<I", hirc_bytes, params_offset)[0]
+        params_offset += 4
+        if plugin_params_size < _MAX_PLUGIN_PARAMS_SIZE:
+            params_offset += plugin_params_size
+    return wem_id, params_offset
 
 
-def parse_parent(raw, p, end, variant):
-    base_offset, fx_size = PARENT_VARIANTS[variant]
-    if p + 2 > end:
+def parse_music_track(hirc_bytes, offset, end):
+    # Returns (wem ids, offset of the NodeBaseParams), the offset None when the clip automation does not add up.
+    if offset + 5 > end:
         return None
-    num_fx = raw[p + 1]
-    offset = p + base_offset
-    if num_fx:
-        if num_fx > _MAX_PARENT_FX:
-            return None
-        offset += 1 + num_fx * fx_size
-    if offset + 4 > end:
+    source_count = struct.unpack_from("<I", hirc_bytes, offset + 1)[0]
+    position = offset + 5
+    if source_count > _MAX_TRACK_SOURCES or position + source_count * SOURCE_DATA_SIZE > end:
         return None
-    return struct.unpack_from("<I", raw, offset)[0]
-
-
-# The wems come from the sources and the playlist, and the parent sits past the clip automation.
-def parse_music_track(raw, p, end, variant):
-    if p + 5 > end:
-        return None
-    num_sources = struct.unpack_from("<I", raw, p + 1)[0]
-    if num_sources > _MAX_TRACK_SOURCES:
-        return None
-    q = p + 5
-    if q + num_sources * SOURCE_DATA_SIZE > end:
-        return None
-    sources = set()
-    for _ in range(num_sources):
-        sources.add(struct.unpack_from("<I", raw, q + 5)[0])
-        q += SOURCE_DATA_SIZE
-    parent = None
-    if q + 4 <= end:
-        num_playlist = struct.unpack_from("<I", raw, q)[0]
-        q += 4
-        if num_playlist <= _MAX_TRACK_PLAYLIST and q + num_playlist * TRACK_SRC_INFO_SIZE <= end:
-            for _ in range(num_playlist):
-                sources.add(struct.unpack_from("<I", raw, q + 4)[0])
-                q += TRACK_SRC_INFO_SIZE
-            parent = _music_track_parent(raw, q, end, variant)
+    wem_ids = set()
+    for _ in range(source_count):
+        wem_ids.add(struct.unpack_from("<I", hirc_bytes, position + 5)[0])
+        position += SOURCE_DATA_SIZE
+    params_offset = None
+    if position + 4 <= end:
+        clip_count = struct.unpack_from("<I", hirc_bytes, position)[0]
+        position += 4
+        if clip_count <= _MAX_TRACK_CLIPS and position + clip_count * TRACK_SOURCE_INFO_SIZE <= end:
+            for _ in range(clip_count):
+                wem_ids.add(struct.unpack_from("<I", hirc_bytes, position + 4)[0])
+                position += TRACK_SOURCE_INFO_SIZE
+            params_offset = _track_params_offset(hirc_bytes, position + 4)
     # A zero source is an empty slot, never a wem.
-    sources.discard(0)
-    return sources, parent
+    wem_ids.discard(0)
+    return wem_ids, params_offset
 
 
-def _music_track_parent(raw, q, end, variant):
+def _track_params_offset(hirc_bytes, position):
     try:
-        q += 4
-        num_clips = struct.unpack_from("<I", raw, q)[0]
-        q += 4
-        if num_clips > _MAX_TRACK_CLIPS:
+        automation_count = struct.unpack_from("<I", hirc_bytes, position)[0]
+        position += 4
+        if automation_count > _MAX_TRACK_AUTOMATIONS:
             return None
-        for _ in range(num_clips):
-            q += 8
-            num_points = struct.unpack_from("<I", raw, q)[0]
-            q += 4
-            if num_points > _MAX_CLIP_POINTS:
+        for _ in range(automation_count):
+            point_count = struct.unpack_from("<I", hirc_bytes, position + 8)[0]
+            if point_count > _MAX_AUTOMATION_POINTS:
                 return None
-            q += 12 * num_points
-        q += 5
-        return parse_parent(raw, q, end, variant)
-    except Exception:
+            position += 12 + 12 * point_count
+    except struct.error:
         return None
+    return position + 5
 
 
-def calibrate_parent_variant(samples, object_ids, kind):
-    best, best_score = "bus7", -1.0
+def parse_parent(hirc_bytes, offset, end, variant):
+    parent_offset, fx_size = PARENT_VARIANTS[variant]
+    if offset + 2 > end:
+        return None
+    fx_count = hirc_bytes[offset + 1]
+    position = offset + parent_offset
+    if fx_count:
+        if fx_count > _MAX_PARENT_FX:
+            return None
+        position += 1 + fx_count * fx_size
+    if position + 4 > end:
+        return None
+    return struct.unpack_from("<I", hirc_bytes, position)[0]
+
+
+def calibrate_parent_variant(samples, object_ids):
+    best_variant, best_score = "bus7", -1.0
     for variant in PARENT_VARIANTS:
-        good = total = 0
-        for raw, p, end in samples:
-            if kind == "music":
-                # Music nodes start with a flags byte before their NodeBaseParams.
-                p = p + 1
-            parent = parse_parent(raw, p, end, variant)
-            if parent is None:
+        parent_count = known_count = 0
+        for hirc_bytes, offset, end in samples:
+            parent_id = parse_parent(hirc_bytes, offset, end, variant)
+            if parent_id is None:
                 continue
-            total += 1
-            if parent == 0 or parent in object_ids:
-                good += 1
-        score = good / total if total else 0.0
+            parent_count += 1
+            if parent_id == 0 or parent_id in object_ids:
+                known_count += 1
+        score = known_count / parent_count if parent_count else 0.0
         if score > best_score:
-            best, best_score = variant, score
-    return best, best_score
+            best_variant, best_score = variant, score
+    return best_variant, best_score
 
 
-def parse_dialogue_children(raw, p, end):
-    if p + 10 > end:
+def parse_dialogue_node_ids(hirc_bytes, offset, end):
+    # Every node of the tree gives its id, or a child index the caller tells apart by the known object ids.
+    if offset + 10 > end:
         return []
-    depth = struct.unpack_from("<I", raw, p + 1)[0]
+    depth = struct.unpack_from("<I", hirc_bytes, offset + 1)[0]
     if depth > _MAX_TREE_DEPTH_DIALOGUE:
         return []
-    q = p + 5 + depth * 5
-    if q + 5 > end:
+    position = offset + 5 + depth * 5
+    if position + 5 > end:
         return []
-    tree_size = struct.unpack_from("<I", raw, q)[0]
-    q += 5
-    if tree_size > end - q + 4 or tree_size % TREE_NODE_SIZE:
+    tree_size = struct.unpack_from("<I", hirc_bytes, position)[0]
+    position += 5
+    if tree_size > end - position + 4 or tree_size % TREE_NODE_SIZE:
         return []
-    return [struct.unpack_from("<I", raw, q + i * TREE_NODE_SIZE + 4)[0]
-            for i in range(tree_size // TREE_NODE_SIZE)]
+    node_ids = []
+    for node_offset in range(position, position + tree_size, TREE_NODE_SIZE):
+        node_ids.append(struct.unpack_from("<I", hirc_bytes, node_offset + 4)[0])
+    return node_ids
 
 
-# Children always sit forward in the node array, so a union that cannot point there is an audio node.
-# There is no cap on the child count: a big switch's default branch has hundreds of children.
-def decode_decision_tree(tree, depth):
-    count = len(tree) // TREE_NODE_SIZE
-    if not count:
+def decode_decision_tree(tree_bytes, depth):
+    # Children always sit forward in the node array, so a union that cannot point there is an audio node.
+    # There is no cap on the child count: a big switch's default branch has hundreds of children.
+    nodes = [(key, union) for key, union, _, _ in struct.iter_unpack("<IIHH", tree_bytes)]
+    if not nodes:
         return None
-    nodes = [struct.unpack_from("<IIHH", tree, i * TREE_NODE_SIZE) for i in range(count)]
     leaves = []
 
-    def visit(idx, level, path):
-        key, union = nodes[idx][0], nodes[idx][1]
-        child_idx, child_count = union & 0xFFFF, union >> 16
-        if level >= depth or child_count == 0 or child_idx <= idx or child_idx + child_count > count:
-            leaves.append((tuple(path + [key]), union))
+    def visit(node_index, path):
+        key, union = nodes[node_index]
+        path = path + (key,)
+        child_index, child_count = union & 0xFFFF, union >> 16
+        if len(path) >= depth or child_count == 0 or child_index <= node_index or child_index + child_count > len(nodes):
+            leaves.append((path, union))
             return
-        for k in range(child_count):
-            visit(child_idx + k, level + 1, path + [key])
+        for i in range(child_index, child_index + child_count):
+            visit(i, path)
 
     root_union = nodes[0][1]
-    root_child_idx, root_child_count = root_union & 0xFFFF, root_union >> 16
-    if not root_child_count or root_child_idx + root_child_count > count:
+    child_index, child_count = root_union & 0xFFFF, root_union >> 16
+    if not child_count or child_index + child_count > len(nodes):
         return None
-    for k in range(root_child_count):
-        visit(root_child_idx + k, 1, [])
+    for i in range(child_index, child_index + child_count):
+        visit(i, ())
     return leaves
 
 
-# A DialogueEvent starts with probability(1), depth(4), one group entry(5) per level, tree size(4), mode(1).
-def parse_dialogue_tree(raw, p, end):
-    if p + 10 > end:
+def parse_dialogue_tree(hirc_bytes, offset, end):
+    # A DialogueEvent starts with probability(1), depth(4), one group entry(5) per level, tree size(4), mode(1).
+    if offset + 10 > end:
         return None
-    depth = struct.unpack_from("<I", raw, p + 1)[0]
+    depth = struct.unpack_from("<I", hirc_bytes, offset + 1)[0]
     if not depth or depth > _MAX_TREE_DEPTH_DIALOGUE:
         return None
-    q = p + 5
-    if q + depth * 5 + 5 > end:
+    position = offset + 5
+    if position + depth * 5 + 5 > end:
         return None
-    groups = struct.unpack_from(f"<{depth}I", raw, q)
-    group_types = tuple(raw[q + 4 * depth: q + 5 * depth])
-    q += depth * 5
-    tree_size = struct.unpack_from("<I", raw, q)[0]
-    q += 5
-    if tree_size % TREE_NODE_SIZE or q + tree_size > end:
+    group_ids = struct.unpack_from(f"<{depth}I", hirc_bytes, position)
+    group_types = tuple(hirc_bytes[position + 4 * depth:position + 5 * depth])
+    position += depth * 5
+    tree_size = struct.unpack_from("<I", hirc_bytes, position)[0]
+    position += 5
+    if tree_size % TREE_NODE_SIZE or position + tree_size > end:
         return None
-    leaves = decode_decision_tree(raw[q:q + tree_size], depth)
-    if not leaves:
-        return None
-    return DecisionTree(groups, group_types, leaves)
+    leaves = decode_decision_tree(hirc_bytes[position:position + tree_size], depth)
+    return DecisionTree(group_ids, group_types, leaves) if leaves else None
 
 
-# The tree ends a MusicSwitchCntr whose front shifts across Wwise versions, so it is probed from the end.
-# A candidate must match its depth and point at known objects.
-def parse_music_switch_tree(raw, p, end, object_ids):
-    for tree_size in range(TREE_NODE_SIZE, end - p - 9, TREE_NODE_SIZE):
+def parse_music_switch_tree(hirc_bytes, offset, end, object_ids):
+    # The tree ends a MusicSwitchCntr whose front shifts across Wwise versions, so it is probed from the end.
+    # A candidate must match its depth and point at known objects.
+    for tree_size in range(TREE_NODE_SIZE, end - offset - 9, TREE_NODE_SIZE):
         size_offset = end - tree_size - 5
-        if size_offset - 9 < p:
+        if size_offset - 9 < offset:
             break
-        if struct.unpack_from("<I", raw, size_offset)[0] != tree_size:
+        if struct.unpack_from("<I", hirc_bytes, size_offset)[0] != tree_size:
             continue
         for depth in range(1, _MAX_TREE_DEPTH_MUSIC + 1):
             depth_offset = size_offset - 5 * depth - 4
-            if depth_offset < p:
+            if depth_offset < offset:
                 break
-            if struct.unpack_from("<I", raw, depth_offset)[0] != depth:
+            if struct.unpack_from("<I", hirc_bytes, depth_offset)[0] != depth:
                 continue
-            groups = struct.unpack_from(f"<{depth}I", raw, depth_offset + 4)
-            group_types = tuple(raw[depth_offset + 4 + 4 * depth: depth_offset + 4 + 5 * depth])
-            leaves = decode_decision_tree(raw[size_offset + 5: size_offset + 5 + tree_size], depth)
+            leaves = decode_decision_tree(hirc_bytes[size_offset + 5:end], depth)
             if not leaves:
                 continue
-            valid = sum(1 for _keys, target in leaves if target == 0 or target in object_ids)
-            if valid < len(leaves) * _MUSIC_TREE_MIN_VALID_LEAVES:
+            valid_count = sum(1 for _, node_id in leaves if node_id == 0 or node_id in object_ids)
+            if valid_count < len(leaves) * _MUSIC_TREE_MIN_VALID_LEAVES:
                 continue
-            return DecisionTree(groups, group_types, leaves)
+            groups_offset = depth_offset + 4
+            group_ids = struct.unpack_from(f"<{depth}I", hirc_bytes, groups_offset)
+            group_types = tuple(hirc_bytes[groups_offset + 4 * depth:groups_offset + 5 * depth])
+            return DecisionTree(group_ids, group_types, leaves)
     return None
 
 
-# The NodeBaseParams size varies, so every offset is probed for a tail that closes on the object end.
-def parse_switch_container(raw, p, end, object_ids):
-    for q in range(p, end - 22):
-        group_type = raw[q]
-        if group_type > 1 or raw[q + 9] > 1:
+def parse_switch_container(hirc_bytes, offset, end, object_ids):
+    # The NodeBaseParams size varies, so every offset is probed for a tail that closes on the object end.
+    for group_offset in range(offset, end - 22):
+        group_type = hirc_bytes[group_offset]
+        if group_type > 1 or hirc_bytes[group_offset + 9] > 1:
             continue
-        group_id = struct.unpack_from("<I", raw, q + 1)[0]
+        group_id = struct.unpack_from("<I", hirc_bytes, group_offset + 1)[0]
         if not group_id:
             continue
-        r = q + 10
-        num_children = struct.unpack_from("<I", raw, r)[0]
-        r += 4
-        if num_children > _MAX_SWITCH_ENTRIES or r + num_children * 4 + 4 > end:
+        child_count = struct.unpack_from("<I", hirc_bytes, group_offset + 10)[0]
+        position = group_offset + 14
+        if child_count > _MAX_SWITCH_ENTRIES or position + child_count * 4 + 4 > end:
             continue
-        children = struct.unpack_from(f"<{num_children}I", raw, r)
-        r += num_children * 4
-        if any(child not in object_ids for child in children):
+        child_ids = struct.unpack_from(f"<{child_count}I", hirc_bytes, position)
+        if any(child_id not in object_ids for child_id in child_ids):
             continue
-        assignments = _read_switch_assignments(raw, r, end)
+        assignments = _read_switch_assignments(hirc_bytes, position + child_count * 4, end)
         if assignments is None:
             continue
-        assignments, r = assignments
-        num_params = struct.unpack_from("<I", raw, r)[0]
-        r += 4
-        if not any(r + num_params * size == end for size in SWITCH_PARAM_SIZES):
-            continue
-        return SwitchContainer(group_type, group_id, assignments)
+        node_ids_by_value_id, position = assignments
+        param_count = struct.unpack_from("<I", hirc_bytes, position)[0]
+        if any(position + 4 + param_count * param_size == end for param_size in SWITCH_PARAM_SIZES):
+            return SwitchContainer(group_type, group_id, node_ids_by_value_id)
     return None
 
 
-# Some banks assign nodes the child list leaves out.
-def _read_switch_assignments(raw, r, end):
-    num_switches = struct.unpack_from("<I", raw, r)[0]
-    r += 4
-    if num_switches > _MAX_SWITCH_ENTRIES:
+def _read_switch_assignments(hirc_bytes, position, end):
+    # Some banks assign nodes the child list leaves out.
+    value_count = struct.unpack_from("<I", hirc_bytes, position)[0]
+    position += 4
+    if value_count > _MAX_SWITCH_ENTRIES:
         return None
-    assignments = {}
-    for _ in range(num_switches):
-        if r + 8 > end:
+    node_ids_by_value_id = {}
+    for _ in range(value_count):
+        if position + 8 > end:
             return None
-        switch_id, num_nodes = struct.unpack_from("<II", raw, r)
-        r += 8
-        if num_nodes > _MAX_SWITCH_ENTRIES or r + num_nodes * 4 > end:
+        value_id, node_count = struct.unpack_from("<II", hirc_bytes, position)
+        position += 8
+        if node_count > _MAX_SWITCH_ENTRIES or position + node_count * 4 > end:
             return None
-        assignments.setdefault(switch_id, set()).update(struct.unpack_from(f"<{num_nodes}I", raw, r))
-        r += num_nodes * 4
-    if r + 4 > end:
+        node_ids = struct.unpack_from(f"<{node_count}I", hirc_bytes, position)
+        node_ids_by_value_id.setdefault(value_id, set()).update(node_ids)
+        position += node_count * 4
+    if position + 4 > end:
         return None
-    return assignments, r
+    return node_ids_by_value_id, position

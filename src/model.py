@@ -2,14 +2,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
-# The kind of a resolved name, spelled as the Type column and the json export show it.
-# The spelling is part of the export format, so a reload depends on it.
 class Kind:
+    # The spelling is the Type column's and the json export's, so reloading an export depends on it.
     EVENT = "Event"
     DIALOGUE_EVENT = "DialogueEvent"
     # An event the game's files name but no scanned bank holds.
     ABSENT_EVENT = "Event (no bank)"
-    BANK = "Bank"
+    BNK = "Bank"
     # A wem whose own id is the hash of the name.
     DIRECT_WEM = "Direct WEM"
     # A streamed voice file, named after its path with a 64-bit id.
@@ -29,13 +28,12 @@ class Kind:
     TAGGED = "Tagged"
 
     EVENTS = (EVENT, DIALOGUE_EVENT)
-    ALL_EVENTS = EVENTS + (ABSENT_EVENT,)
+    ALL_EVENTS = (EVENT, DIALOGUE_EVENT, ABSENT_EVENT)
     GROUPS = (STATE_GROUP, SWITCH_GROUP)
     VALUES = (STATE, SWITCH)
     SYNCS = (STATE, SWITCH, STATE_GROUP, SWITCH_GROUP)
 
 
-# hash_id is the id the name matched, and wem_ids the wems it plays or selects.
 @dataclass(eq=False, slots=True)
 class NameMatch:
     name: str
@@ -44,13 +42,13 @@ class NameMatch:
     hash_id: int = 0
 
 
-# A "pck" location is a whole file of a package table, a "bnk" one a copy inside a bank.
-# The bank copy is often only the short prefetch stub of a streamed file.
 @dataclass(eq=False, slots=True)
 class WemLocation:
+    # A "pck" location is a whole file of a package table, a "bnk" one a copy inside a bank.
+    # The bank copy is often only the short prefetch stub of a streamed file.
     file_path: str
     bnk_id: int
-    lang: str
+    language: str
     offset: int
     size: int
     kind: str
@@ -58,7 +56,7 @@ class WemLocation:
     def label(self):
         text = Path(self.file_path).name
         if "persistent" in self.file_path.lower():
-            text = "Persistent/" + text
+            text = f"Persistent/{text}"
         if self.kind == "bnk":
             text += f" > bnk {self.bnk_id}"
         return text
